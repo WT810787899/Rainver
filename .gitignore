@@ -32,3 +32,4 @@ cache/
 # Tool / agent directories
 .opencode/
 .trae/
+.trae-html-share-packages/
