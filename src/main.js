@@ -7,8 +7,10 @@ import { invoke, convertFileSrc } from './vendor/core.js';
 import { getCurrentWindow } from './vendor/window.js';
 import { listen } from './vendor/event.js';
 import { LogicalSize, LogicalPosition, PhysicalPosition, PhysicalSize } from './vendor/dpi.js';
+import { desktopDir, downloadDir, documentDir, pictureDir, audioDir, videoDir } from './vendor/path.js';
 import { renderAboutHtml, ABOUT } from './about.js';
 import { WebDemuxerPlayer, probeCached, probeResultSync, isMseSupported } from './web-player.js';
+import { SubtitleLayer, detectSubtitles, loadSubtitleCues, pickBestSubtitle, setSubtitleConfig } from './subtitles.js';
 
 console.log('[main.js] module loaded successfully');
 
@@ -33,12 +35,14 @@ const state = {
   viewerIndex: -1,
   tabs: [],            // 文件区标签页（每个标签 = 一个目录路径）
   activeTab: 0,
+  backStack: [],       // 后退历史：目录路径（'' = 首页）
   progress: {},        // 播放进度：path -> 秒（持久化，续播用）
   thumbCache: new Map(),  // path -> {url, duration, w, h}
   thumbPromises: new Map(), // path -> Promise（并发去重）
   thumbFailed: new Set(),   // 已知取不到缩略图的路径（负缓存，避免反复请求）
 
   infoCache: new Map(),
+  propsCache: new Map(),   // 媒体属性（帧率/编码/码率）探测缓存，供元信息面板复用
   treeState: new Set(),   // 展开的树节点路径
   collectionMode: false,  // 集锦箱模式：文件区显示收藏文件而非目录
   penetrate: null,        // L230：穿透扫描中的目录路径（null = 普通单层浏览）
@@ -49,10 +53,403 @@ const state = {
 
 
 
-const $ = (id) => document.getElementById(id);
-const scroller = $('scroller');
-const content = $('content');
+// ─────────── 双栏视图 ───────────
+// 两栏使用同一套结构（标签栏 / 滚动区 / 状态栏各一份），$() 按聚焦分栏解析；
+// 每个分栏拥有独立的目录、标签页、筛选排序与视图模式记忆。
+const PANE_IDS = ['tabBar', 'tabList', 'btnNewTab', 'searchInput', 'searchIcon', 'searchScope', 'searchClear', 'searchHistory', 'searchPager', 'searchFirst', 'searchPrev', 'searchNext', 'searchLast', 'searchPageInput', 'searchPageInfo', 'listHeader', 'scroller', 'content', 'statusBar', 'statCount', 'statPath', 'statSel'];
+const paneEls = [new Map(), new Map()];
+for (const id of PANE_IDS) {
+  const list = document.querySelectorAll(`[id="${id}"]`);
+  if (list[0]) paneEls[0].set(id, list[0]);
+  if (list[1]) paneEls[1].set(id, list[1]);
+}
+let activePane = 0;
+
+const $ = (id) => {
+  const el = paneEls[activePane].get(id);
+  if (el) return el;
+  // 动态节点（欢迎页 / 地址输入框等）优先在当前分栏内查找
+  const root = document.getElementById(activePane === 0 ? 'paneA' : 'paneB');
+  const scoped = root?.querySelector(`[id="${CSS.escape(id)}"]`);
+  return scoped || document.getElementById(id);
+};
+let scroller = $('scroller');
+let content = $('content');
 const viewerImg = $('viewerImg');
+
+
+const PANE_STATE_KEYS = ['rootDir', 'currentDir', 'items', 'filtered', 'selected', 'selection', 'selVersion', 'tabs', 'activeTab', 'backStack', 'collectionMode', 'penetrate', 'pendingReveal', 'galleryVer', 'searchMode', 'searchTotal', 'searchReachable', 'searchMs', 'searchOffset', 'searchKey', 'searchPageSize', 'searchReady'];
+const PANE_CFG_KEYS = ['viewMode', 'thumbSize', 'galleryThumbSize', 'listThumbSize', 'filterKind', 'sortMode', 'galleryLayout'];
+const DUAL_PANE_KEY = 'rainverDualPane';
+
+const dual = {
+  enabled: false,
+  ready: false,
+  busy: false,
+  split: 0.5,
+  panes: [
+    { state: { items: [], filtered: [], selected: -1, selection: new Set(), selVersion: 0, tabs: [], activeTab: 0, backStack: [], currentDir: '', rootDir: '', penetrate: null, collectionMode: false, pendingReveal: null, galleryVer: 0 }, cfg: {}, loaded: true, needsRefresh: false, renderSig: '', renderRef: null },
+    { state: { items: [], filtered: [], selected: -1, selection: new Set(), selVersion: 0, tabs: [], activeTab: 0, backStack: [], currentDir: '', rootDir: '', penetrate: null, collectionMode: false, pendingReveal: null, galleryVer: 0 }, cfg: {}, loaded: false, needsRefresh: false, renderSig: '', renderRef: null },
+  ],
+};
+
+const paneRoot = (i) => document.getElementById(i === 0 ? 'paneA' : 'paneB');
+const paneTabSlot = (i) => document.getElementById(i === 0 ? 'paneTabsA' : 'paneTabsB');
+const mediaMain = document.getElementById('mediaMain');
+const PANE_SPLIT_MIN = 0.2;
+const PANE_SPLIT_MAX = 0.8;
+
+/** 设置分栏占比（0.2–0.8），标签行与内容区共用同一个 CSS 变量 */
+function setPaneSplit(ratio, persist = true) {
+  dual.split = Math.max(PANE_SPLIT_MIN, Math.min(PANE_SPLIT_MAX, ratio));
+  mediaMain?.style.setProperty('--pane-split', `${(dual.split * 100).toFixed(2)}%`);
+  if (persist) persistDualSoon();
+}
+
+// 拖动分栏交界调整占比（标签行与内容区各一个手柄）
+let paneSplitDrag = null;
+for (const el of [document.getElementById('paneSplitTab'), document.getElementById('paneSplitBody')]) {
+  el?.addEventListener('pointerdown', (e) => {
+    if (!dual.enabled || e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    paneSplitDrag = el;
+    document.body.classList.add('pane-resizing');
+    el.setPointerCapture?.(e.pointerId);
+  });
+}
+window.addEventListener('pointermove', (e) => {
+  if (!paneSplitDrag) return;
+  const rect = document.getElementById('paneBodyRow')?.getBoundingClientRect();
+  if (!rect || !rect.width) return;
+  setPaneSplit((e.clientX - rect.left) / rect.width, false);
+});
+function endPaneSplitDrag() {
+  if (!paneSplitDrag) return;
+  paneSplitDrag = null;
+  document.body.classList.remove('pane-resizing');
+  if (dual.enabled) {
+    // 宽度已变化：按新宽度重排当前分栏
+    invalidateRender();
+    renderVirtual();
+  }
+  persistDualSoon();
+}
+window.addEventListener('pointerup', endPaneSplitDrag);
+window.addEventListener('pointercancel', endPaneSplitDrag);
+
+/** 初始化两个分栏的记忆槽位（cfg 默认值与当前配置对齐） */
+function initPaneRecords() {
+  for (let i = 0; i < 2; i++) {
+    const p = dual.panes[i];
+    for (const k of PANE_CFG_KEYS) if (p.cfg[k] === undefined) p.cfg[k] = state.cfg?.[k];
+    if (!(p.state.selection instanceof Set)) p.state.selection = new Set();
+    if (!Array.isArray(p.state.items)) p.state.items = [];
+    if (!Array.isArray(p.state.filtered)) p.state.filtered = [];
+    if (!Array.isArray(p.state.tabs)) p.state.tabs = [];
+  }
+}
+
+/** 把当前全局状态写回指定分栏的记忆槽 */
+function snapshotPane(i = activePane) {
+  const p = dual.panes[i];
+  for (const k of PANE_STATE_KEYS) p.state[k] = state[k];
+  if (state.cfg) for (const k of PANE_CFG_KEYS) p.cfg[k] = state.cfg[k];
+  p.renderSig = lastRenderSig;
+  p.renderRef = lastFilteredRef;
+}
+
+/** 从指定分栏的记忆槽恢复全局状态与 DOM 引用 */
+function restorePane(i) {
+  const p = dual.panes[i];
+  for (const k of PANE_STATE_KEYS) state[k] = p.state[k];
+  if (state.cfg) {
+    for (const k of PANE_CFG_KEYS) state.cfg[k] = p.cfg[k];
+  }
+  lastRenderSig = p.renderSig || '';
+  lastFilteredRef = p.renderRef || null;
+  activePane = i;
+  content = paneEls[i].get('content');
+  scroller = paneEls[i].get('scroller');
+}
+
+/** 复制分栏记忆（关闭双栏时把聚焦栏状态交给左栏） */
+function copyPaneRecord(from, to) {
+  const a = dual.panes[from];
+  const b = dual.panes[to];
+  for (const k of PANE_STATE_KEYS) {
+    const v = a.state[k];
+    b.state[k] = v instanceof Set ? new Set(v) : (Array.isArray(v) ? v.slice() : v);
+  }
+  b.cfg = { ...a.cfg };
+  b.renderSig = a.renderSig;
+  b.renderRef = a.renderRef;
+  b.loaded = true;
+  b.needsRefresh = false;
+}
+
+function updatePaneFocusUI(i) {
+  document.body.classList.toggle('pane-b-active', i === 1);
+  for (let k = 0; k < 2; k++) {
+    paneRoot(k)?.classList.toggle('pane-active', k === i);
+    paneTabSlot(k)?.classList.toggle('is-active', k === i);
+  }
+}
+
+/** 暂停非聚焦分栏里的卡片预览，避免后台发声/占用解码 */
+function pausePanePreviews(i) {
+  paneRoot(i)?.querySelectorAll('video.auto-preview').forEach((v) => v.pause());
+}
+
+/** 工具条 / 标签 / 地址栏 / 状态栏全部对齐当前聚焦分栏（不重建列表） */
+function refreshPaneChrome() {
+  applyListCols();  // 列表列宽（当前分栏的持久化设置）
+  syncListHeader(); // 列表表头显隐 / 排序指示
+  document.querySelectorAll('.viewBtn').forEach((b) =>
+    b.classList.toggle('active', b.dataset.view === (state.cfg?.viewMode ?? 'grid')));
+  const zs = $('zoomSlider');
+  if (zs) { applyZoomRange(); zs.value = activeThumbSize(); }
+  $('btnLayout')?.classList.toggle('hidden', state.cfg?.viewMode !== 'gallery');
+  const fk = $('filterKind');
+  if (fk) fk.value = state.cfg?.filterKind || 'all';
+  const sm = $('sortMode');
+  if (sm) sm.value = state.cfg?.sortMode || 'type';
+  renderTabs();
+  renderBreadcrumb();
+  updateStats();
+  updateSelStatus();
+  showInfo(state.selected);
+  syncCollectionModeBtn();
+  syncPenetrateButtons();
+  updateBackBtn();
+  updateQuickDirActive();
+  updateTreeDriveHint(state.currentDir);
+  revealInTree(state.currentDir).catch(() => {});
+}
+
+function syncDualBtn() {
+  document.getElementById('btnDual')?.classList.toggle('on', dual.enabled);
+}
+
+/** 聚焦分栏切换：保存旧栏记忆 → 恢复新栏记忆 → 刷新共享外框 */
+function setActivePane(i) {
+  if (i === activePane) return;
+  if (!dual.enabled) i = 0;
+  if (i === activePane) return;
+  const old = activePane;
+  snapshotPane(old);
+  // 旧栏还在流式扫描：废弃剩余批次，下次聚焦时重新加载
+  if (!dirChunkDone) {
+    dirChunkSeq++;
+    dirChunkDone = true;
+    dual.panes[old].needsRefresh = true;
+  }
+  pausePanePreviews(old);
+  restorePane(i);
+  updatePaneFocusUI(i);
+  refreshPaneChrome();
+  if (!dual.panes[i].loaded || dual.panes[i].needsRefresh) {
+    loadPane(i);
+  } else {
+    // 分栏可能在隐藏期间经历窗口缩放：按当前宽度重排（签名相同则零成本）
+    renderVirtual();
+    scheduleAutoPreviews();
+  }
+  persistDualSoon();
+}
+
+/** 加载指定分栏的内容（该分栏必须已聚焦） */
+async function loadPane(i) {
+  if (i !== activePane) return;
+  const p = dual.panes[i];
+  p.loaded = true;
+  p.needsRefresh = false;
+  if (state.currentDir) {
+    await openDirectory(state.currentDir);
+  } else {
+    state.items = [];
+    state.filtered = [];
+    resetSelection();
+    renderTabs();
+    renderBreadcrumb();
+    applyFilter();
+  }
+}
+
+/** 右侧分栏首次载入：沿用左栏目录，之后各自独立记忆 */
+async function ensurePaneBFilled() {
+  const b = dual.panes[1];
+  if (!b.state.currentDir && !(b.state.tabs || []).length) {
+    b.state.currentDir = state.currentDir;
+    b.state.rootDir = state.currentDir;
+    b.state.tabs = (state.tabs || []).slice();
+    b.state.activeTab = state.activeTab;
+  }
+  const back = activePane;
+  activePane = 1;
+  restorePane(1);
+  await loadPane(1);
+  snapshotPane(1);
+  if (back !== 1) {
+    activePane = back;
+    restorePane(back);
+  }
+  updatePaneFocusUI(activePane);
+  refreshPaneChrome();
+}
+
+/** 开关双栏视图 */
+async function setDualPane(on) {
+  if (on === dual.enabled || dual.busy) return;
+  dual.busy = true;
+  try {
+    if (on) {
+      snapshotPane(activePane);
+      dual.enabled = true;
+      document.body.classList.add('dual-pane');
+      syncDualBtn();
+      updatePaneFocusUI(activePane);
+      if (!dual.panes[1].loaded || dual.panes[1].needsRefresh) {
+        await ensurePaneBFilled();
+      }
+      // 宽度变为一半：左栏虚拟列表重排
+      invalidateRender();
+      renderVirtual();
+      scheduleAutoPreviews();
+    } else {
+      const keep = activePane;
+      snapshotPane(keep);
+      dual.enabled = false;
+      document.body.classList.remove('dual-pane');
+      syncDualBtn();
+      pausePanePreviews(1); // 隐藏右栏：停掉其中的卡片预览
+      if (keep === 1) {
+        // 聚焦右栏时关闭：右栏状态接管到左栏并重建左栏内容
+        copyPaneRecord(1, 0);
+        activePane = 0;
+        restorePane(0);
+        invalidateRender();
+        renderTabs();
+        renderBreadcrumb();
+        updateStats();
+        renderVirtual();
+      } else {
+        activePane = 0;
+        restorePane(0);
+        // 宽度恢复整宽：左栏虚拟列表重排
+        invalidateRender();
+        renderVirtual();
+      }
+      updatePaneFocusUI(0);
+      refreshPaneChrome();
+      scheduleAutoPreviews();
+    }
+    persistDualSoon();
+  } finally {
+    dual.busy = false;
+  }
+}
+
+function readDualState() {
+  try { return JSON.parse(localStorage.getItem(DUAL_PANE_KEY) || 'null'); } catch { return null; }
+}
+
+/** 持久化分栏记忆（视图模式 / 目录 / 标签页等） */
+function persistDual() {
+  if (!dual.ready || !state.cfg) return;
+  try {
+    snapshotPane(activePane);
+    const data = {
+      v: 1,
+      enabled: dual.enabled,
+      active: activePane,
+      split: dual.split,
+      panes: dual.panes.map((p) => ({
+        cfg: { ...p.cfg },
+        currentDir: p.state.currentDir || '',
+        tabs: (p.state.tabs || []).map((x) => x ?? null),
+        activeTab: p.state.activeTab || 0,
+      })),
+    };
+    localStorage.setItem(DUAL_PANE_KEY, JSON.stringify(data));
+  } catch { /* 忽略存储失败 */ }
+}
+
+let dualPersistTimer = 0;
+function persistDualSoon() {
+  clearTimeout(dualPersistTimer);
+  dualPersistTimer = setTimeout(persistDual, 400);
+}
+
+/** 启动时恢复上次的双栏状态（左栏已在 init 中恢复并加载完成） */
+async function restoreDualSession(saved) {
+  // 先开启双栏布局：分栏宽度就位后，两栏的虚拟列表才能按正确宽度排版
+  dual.enabled = true;
+  document.body.classList.add('dual-pane');
+  syncDualBtn();
+  // 左栏按半宽重排
+  invalidateRender();
+  renderVirtual();
+  snapshotPane(0);
+
+  const rec = saved.panes?.[1];
+  const b = dual.panes[1];
+  if (rec) {
+    for (const k of PANE_CFG_KEYS) if (rec.cfg && rec.cfg[k] !== undefined) b.cfg[k] = rec.cfg[k];
+    const tabs = Array.isArray(rec.tabs) ? rec.tabs.slice() : [];
+    b.state.tabs = tabs;
+    b.state.activeTab = Math.max(0, Math.min(Number(rec.activeTab) || 0, Math.max(0, tabs.length - 1)));
+    b.state.currentDir = rec.currentDir || (tabs[b.state.activeTab] ?? '');
+    b.state.rootDir = b.state.currentDir;
+  } else {
+    b.state.currentDir = state.currentDir;
+    b.state.rootDir = state.currentDir;
+    b.state.tabs = (state.tabs || []).slice();
+    b.state.activeTab = state.activeTab;
+  }
+  b.state.items = [];
+  b.state.filtered = [];
+  b.state.selected = -1;
+  b.state.selection = new Set();
+  b.loaded = false;
+  b.needsRefresh = false;
+  // 临时切换到右栏完成首次加载（此时右栏已显示，宽度正确）
+  activePane = 1;
+  restorePane(1);
+  await loadPane(1);
+  snapshotPane(1);
+  if (saved.active === 1) {
+    restorePane(1);
+    updatePaneFocusUI(1);
+    refreshPaneChrome();
+  } else {
+    restorePane(0);
+    updatePaneFocusUI(0);
+    refreshPaneChrome();
+  }
+  scheduleAutoPreviews();
+  persistDualSoon();
+}
+
+/** 为两个分栏的同名元素绑定事件；触发时先聚焦事件所在分栏 */
+function onPaneEl(id, ev, handler, opts, focus = true) {
+  for (let i = 0; i < 2; i++) {
+    const el = paneEls[i].get(id);
+    if (!el) continue;
+    el.addEventListener(ev, (e) => {
+      if (focus) setActivePane(i);
+      handler(e, i);
+    }, opts);
+  }
+}
+
+// 点击任意分栏（标签行或内容区）即聚焦；捕获阶段先于内部控件逻辑
+for (let i = 0; i < 2; i++) {
+  const focus = () => setActivePane(i);
+  paneRoot(i)?.addEventListener('pointerdown', focus, true);
+  paneTabSlot(i)?.addEventListener('pointerdown', focus, true);
+}
+
 
 // 调试接口（生产无害）：暴露内部状态供诊断
 window.__state = state;
@@ -80,6 +477,38 @@ async function init() {
     state.cfg = {}; // 极端情况：用默认值兜底
   }
   const c = state.cfg;
+  setSubtitleConfig(c); // 字幕默认样式（预览器/卡片图层共用）
+  syncInfoAutoplayBtn(); // 元信息面板「自动播放」按钮状态
+  syncInfoVolumeUI();    // 元信息面板音量滑竿/静音按钮状态
+
+  // 双栏记忆：先恢复左栏上次的视图模式（目录/标签页稍后一并恢复）
+  const savedDual = readDualState();
+  if (savedDual && Number.isFinite(Number(savedDual.split))) setPaneSplit(Number(savedDual.split), false);
+  if (savedDual?.panes?.[0]?.cfg) {
+    for (const k of PANE_CFG_KEYS) {
+      if (savedDual.panes[0].cfg[k] !== undefined) c[k] = savedDual.panes[0].cfg[k];
+    }
+  }
+  initPaneRecords();
+  // 搜索框禁用浏览器表单填充：WebView2 的原生补全弹层是白色且无法用 CSS 覆盖，
+  // 每次启动换一个 name，避免命中历史表单记录
+  const rvSearchName = 'rv-search-' + Math.random().toString(36).slice(2, 8);
+  document.querySelectorAll('input.tool-search').forEach((el) => {
+    el.setAttribute('autocomplete', 'off');
+    el.setAttribute('name', rvSearchName);
+  });
+  syncSearchScopeUI();   // 搜索范围按钮初始文案（本目录 / 全盘）
+  refreshSearchStatus(); // 索引状态（是否已加载/需要提权）
+  // 上次停留在「全盘」范围：启动即加载索引，不用等输入框触发
+  if ((c.searchScope || 'dir') === 'global') {
+    invoke('search_index_ensure')
+      .then((st) => {
+        state.searchStatus = st;
+        state.searchReady = st.phase === 'ready';
+        renderSearchIndexUI();
+      })
+      .catch(() => {});
+  }
 
   // 画廊表演配置迁移 v2：旧版本把幻灯片同屏张数持久化成了 1（旧默认），
   // 新版 0=自动（竖屏 2 张/横屏 1 张）；serde 默认值只补缺失字段、覆盖不了已存的 1
@@ -118,10 +547,14 @@ async function init() {
 
 
   // 视图状态恢复（L80：滑块显示当前视图的独立缩放值）
-  $('zoomSlider').value = c.viewMode === 'gallery' ? (c.galleryThumbSize ?? 260) : (c.thumbSize ?? 160);
+  $('zoomSlider').value = c.viewMode === 'gallery'
+    ? (c.galleryThumbSize ?? 260)
+    : (c.viewMode === 'list' ? (c.listThumbSize ?? 48) : (c.thumbSize ?? 160));
   $('sidebar').style.width = (c.sidebarWidth ?? 240) + 'px';
   $('infoPanel').style.width = (c.infoPanelWidth ?? 280) + 'px';
-  if (c.infoPanelVisible === false) $('infoPanel').classList.add('hidden');
+  // 与配置同步显隐（默认可见）；沉浸模式下同样允许显示
+  $('infoPanel').classList.toggle('hidden', c.infoPanelVisible === false);
+  syncInfoPanelBtn();
   if (c.filterKind) $('filterKind').value = c.filterKind;
   if (c.sortMode) $('sortMode').value = c.sortMode;
 
@@ -145,21 +578,55 @@ async function init() {
 
   // 播放进度与标签页恢复（保持与 state.cfg 同一引用，变更即随 saveCfg 落盘）
   if (!Array.isArray(c.tabs)) c.tabs = [];
+  // 双栏记忆：左栏标签页优先于后端配置恢复
+  const savedTabs0 = savedDual?.panes?.[0]?.tabs;
+  if (Array.isArray(savedTabs0) && savedTabs0.length) {
+    c.tabs.length = 0;
+    c.tabs.push(...savedTabs0);
+  }
   state.tabs = c.tabs;
   state.progress = c.playbackProgress ?? (c.playbackProgress = {});
-  state.activeTab = Math.max(0, Math.min(Number(c.activeTab) || 0, Math.max(0, state.tabs.length - 1)));
+  const savedActive0 = Number(savedDual?.panes?.[0]?.activeTab);
+  state.activeTab = Math.max(0, Math.min(
+    Number.isFinite(savedActive0) ? savedActive0 : (Number(c.activeTab) || 0),
+    Math.max(0, state.tabs.length - 1)));
   c.activeTab = state.activeTab;
 
 
   // 目录树（磁盘作为根节点）；然后打开当前标签页目录
   await renderTree();
-  const startDir = state.tabs[state.activeTab] || c.lastDir || '';
+  const rec0 = savedDual?.panes?.[0];
+  const startDir = (rec0 && typeof rec0.currentDir === 'string')
+    ? rec0.currentDir
+    : (state.tabs[state.activeTab] || c.lastDir || '');
   if (startDir) {
     await openDirectory(startDir);
   } else {
     renderTabs();
     renderVirtual(); // 欢迎空态
   }
+
+  // 双栏：恢复右栏记忆；上次处于双栏状态则一并恢复布局
+  if (savedDual) {
+    const recB = savedDual.panes?.[1];
+    const b = dual.panes[1];
+    if (recB) {
+      for (const k of PANE_CFG_KEYS) if (recB.cfg?.[k] !== undefined) b.cfg[k] = recB.cfg[k];
+      b.state.tabs = Array.isArray(recB.tabs) ? recB.tabs.slice() : [];
+      b.state.activeTab = Math.max(0, Math.min(Number(recB.activeTab) || 0, Math.max(0, b.state.tabs.length - 1)));
+      b.state.currentDir = recB.currentDir || '';
+      b.state.rootDir = b.state.currentDir;
+    }
+    if (savedDual.enabled) {
+      await restoreDualSession(savedDual);
+    } else {
+      snapshotPane(0);
+    }
+  }
+  dual.ready = true;
+  historyArmed = true;
+  updateBackBtn();
+  persistDualSoon();
 
 
   // 窗口几何恢复由 Rust 端 setup 在窗口显示前完成（config::apply_saved_window_geometry）：
@@ -296,20 +763,30 @@ function setActiveTab(i) {
 let dirChunkSeq = 0;
 let dirChunkDone = true;
 let dirChunkPaint = false;
+// 开发测量：localStorage.rainverPerf = '1' 时扫完打印一次耗时/批次，默认静默
+let dirChunkStats = null;
+const perfDiagOn = () => localStorage.getItem('rainverPerf') === '1';
 listen('dir-chunk', (ev) => {
   const { seq, items } = ev.payload ?? {};
   if (dirChunkDone || seq !== dirChunkSeq || !Array.isArray(items) || !items.length) return;
   state.items.push(...items);
+  if (dirChunkStats) {
+    dirChunkStats.chunks++;
+    dirChunkStats.items += items.length;
+  }
   if (dirChunkPaint) return;
   dirChunkPaint = true;
   requestAnimationFrame(() => {
     dirChunkPaint = false;
     if (!dirChunkDone) applyFilter(); // 过滤+排序+虚拟重绘（rAF 合帧，只渲染可见卡片）
+    if (dirChunkStats) dirChunkStats.paints++;
   });
 });
 
 async function openDirectory(dir, opts = {}) {
   if (!dir) return;
+  // 后退历史：正常导航记录来源目录（后退导航不再入栈）
+  if (!opts.fromBack && historyArmed && state.currentDir !== dir) pushBackEntry(state.currentDir);
   // 真正离开当前目录：释放画廊原图内存池（同目录内的筛选/排序/刷新不丢）
   if (state.currentDir && state.currentDir !== dir) clearGalleryFullPool();
   state.collectionMode = false; // L74：点击新目录时退出集锦箱模式，正常响应
@@ -327,6 +804,7 @@ async function openDirectory(dir, opts = {}) {
 
   state.rootDir = dir;
   state.currentDir = dir;
+  syncDrivePathHighlight(); // 进入任意子目录时，所属磁盘根节点同步上色
   if (state.cfg) state.cfg.lastDir = dir; // 此前只读不写，重启后无法恢复目录
   renderTabs();
   setStatus('加载中…');
@@ -337,6 +815,7 @@ async function openDirectory(dir, opts = {}) {
   renderBreadcrumb();
   const seq = ++dirChunkSeq;
   dirChunkDone = false;
+  dirChunkStats = perfDiagOn() ? { t0: performance.now(), chunks: 0, items: 0, paints: 0 } : null;
   let total = 0;
   try {
     total = await invoke('list_directory_stream', { path: dir, deep: !!opts.deep, seq, includeAll: state.cfg?.mediaOnly === false });
@@ -351,6 +830,11 @@ async function openDirectory(dir, opts = {}) {
   }
   if (seq !== dirChunkSeq) return; // 期间已切换目录：本次结果作废
   dirChunkDone = true;
+  if (dirChunkStats) {
+    const s = dirChunkStats;
+    dirChunkStats = null;
+    console.debug(`[perf] 扫描 ${(performance.now() - s.t0).toFixed(0)}ms · ${s.items} 项 · ${s.chunks} 批 · ${s.paints} 次重绘`);
+  }
   setStatus(opts.deep ? `穿透扫描：${total} 个文件（含全部子目录）` : '');
   applyFilter();
   saveCfg();
@@ -369,6 +853,10 @@ async function openDirectory(dir, opts = {}) {
   renderAudioNow();
   updateQuickDirActive(); // L43：高亮匹配的快捷入口
   revealInTree(dir).catch(() => {}); // 目录树按文件区位置自动定位选中
+  // 悬浮面板正在显示时同样逐级展开并滚动到当前目录（未显示时下次滑出会定位）
+  if ($('hoverTreePanel')?.classList.contains('ht-show')) {
+    revealInTree(dir, $('hoverTree')).catch(() => {});
+  }
   updateTreeDriveHint(dir);   // L229：标题行磁盘「卷标+盘符」
   syncPenetrateButtons();     // L230：穿透按钮状态
 }
@@ -376,31 +864,336 @@ async function openDirectory(dir, opts = {}) {
 
 
 
-/** 筛选（类型 + 搜索）+ 排序 → filtered */
-function applyFilter() {
-  const c = state.cfg ?? {};
-  const kind = c.filterKind || 'all';
-  const q = ($('searchInput').value || '').trim().toLowerCase();
-  let list = state.items;
-  // 类型筛选只作用于媒体：文件夹始终保留（文件区不过滤文件夹）
-  if (kind !== 'all') list = list.filter((it) => it.kind === kind || it.kind === 'folder');
-  if (q) list = list.filter((it) => it.name.toLowerCase().includes(q));
+/** 列表视图列定义（顺序即表头/行内顺序；def 为默认列宽，单位 px） */
+const LIST_COLS = [
+  { key: 'name', label: '名称', field: 'name', def: 280, min: 120, align: 'left' },
+  { key: 'path', label: '路径', field: 'path', def: 220, min: 90, align: 'left' },
+  { key: 'modified', label: '修改时间', field: 'modified', def: 128, min: 84, align: 'left', meta: true },
+  { key: 'res', label: '分辨率', field: 'res', def: 92, min: 60, align: 'left', meta: true },
+  { key: 'dur', label: '时长', field: 'dur', def: 62, min: 46, align: 'left', meta: true },
+  { key: 'size', label: '大小', field: 'size', def: 88, min: 60, align: 'left' },
+  { key: 'ext', label: '扩展名', field: 'ext', def: 76, min: 60, align: 'left' },
+  { key: 'kind', label: '类型', field: 'kind', def: 96, min: 76, align: 'left' },
+];
+const LIST_COL_DEFAULTS = Object.fromEntries(LIST_COLS.map((c) => [c.key, c.def]));
+/** 表头字段 → 排序模式 [升序, 降序] */
+const LIST_SORT_MODES = {
+  kind: ['type', 'typeDesc'],
+  name: ['nameAsc', 'nameDesc'],
+  path: ['pathAsc', 'pathDesc'],
+  ext: ['extAsc', 'extDesc'],
+  modified: ['modifiedAsc', 'modifiedDesc'],
+  size: ['sizeAsc', 'sizeDesc'],
+  res: ['resAsc', 'resDesc'],
+  dur: ['durAsc', 'durDesc'],
+};
+/** 数值类字段首次点击默认降序 */
+const LIST_SORT_DESC_FIRST = new Set(['modified', 'size', 'res', 'dur']);
+/** 排序模式 → 表头字段 + 方向 */
+const LIST_MODE_FIELD = {
+  type: ['kind', 1], typeDesc: ['kind', -1],
+  nameAsc: ['name', 1], nameDesc: ['name', -1],
+  pathAsc: ['path', 1], pathDesc: ['path', -1],
+  extAsc: ['ext', 1], extDesc: ['ext', -1],
+  modifiedAsc: ['modified', 1], modifiedDesc: ['modified', -1],
+  sizeAsc: ['size', 1], sizeDesc: ['size', -1],
+  resAsc: ['res', 1], resDesc: ['res', -1],
+  durAsc: ['dur', 1], durDesc: ['dur', -1],
+};
+function listSortInfo(mode = state.cfg?.sortMode || 'type') {
+  const [field, dir] = LIST_MODE_FIELD[mode] || LIST_MODE_FIELD.type;
+  return { field, dir };
+}
+/** 列宽（用户拖动后持久化在 cfg.listCols，缺省回退默认值） */
+function listColWidth(key) {
+  const w = Number(state.cfg?.listCols?.[key]);
+  return Number.isFinite(w) && w > 0 ? w : (LIST_COL_DEFAULTS[key] ?? 80);
+}
+/** 当前生效的列（列表信息列开关关闭时隐藏 修改时间/分辨率/时长） */
+function visibleListCols() {
+  const meta = state.cfg?.listViewMeta !== false;
+  return LIST_COLS.filter((c) => !c.meta || meta);
+}
+/** 生成 grid 列模板：minmax(最小宽, 用户列宽)，分栏变窄时自动收窄不溢出 */
+function applyListCols() {
+  const tpl = visibleListCols()
+    .map((c) => `minmax(${c.min}px, ${Math.max(c.min, listColWidth(c.key))}px)`)
+    .join(' ');
+  document.documentElement.style.setProperty('--list-cols', tpl);
+}
+/** 分辨率排序权重（像素总数；未加载元数据时为 0） */
+function itemDimPx(it) {
+  if (it.kind !== 'image' && it.kind !== 'video') return 0;
+  const w = it.width || 0, h = it.height || 0;
+  return w > 0 && h > 0 ? w * h : 0;
+}
+/** 时长排序值（秒；未知为 0） */
+function itemDurSec(it) {
+  if (it.kind !== 'video' && it.kind !== 'audio') return 0;
+  return Number(it.duration) || 0;
+}
+/** 扩展名（小写；文件夹为空） */
+function extOf(it) {
+  if (it.kind === 'folder') return '';
+  return String(it.ext || (it.name.match(/\.([^.]+)$/) || [])[1] || '').toLowerCase();
+}
+/** 扩展名比较：无扩展名（文件夹等）始终排在最后 */
+function cmpExt(a, b, dir) {
+  const ea = extOf(a), eb = extOf(b);
+  if (!ea && !eb) return 0;
+  if (!ea) return 1;
+  if (!eb) return -1;
+  return dir > 0 ? ea.localeCompare(eb) : eb.localeCompare(ea);
+}
+/** 数值比较：未知值（0）始终排在最后 */
+function cmpUnknownLast(a, b, dir) {
+  const ua = !(a > 0), ub = !(b > 0);
+  if (ua && ub) return 0;
+  if (ua) return 1;
+  if (ub) return -1;
+  return dir > 0 ? a - b : b - a;
+}
 
-  const mode = c.sortMode || 'type';
-  const cmp = {
-    type: (a, b) => kindRank(a) - kindRank(b) || a.name.localeCompare(b.name, 'zh'),
+/** 类型排序：文件夹统一沉到最后，文件之间按类型分组（升/降序都保持文件夹在底部） */
+function typeCmp(a, b, dir) {
+  const fa = a.kind === 'folder' ? 1 : 0;
+  const fb = b.kind === 'folder' ? 1 : 0;
+  if (fa !== fb) return fa - fb;
+  if (dir > 0) return kindRank(a) - kindRank(b) || a.name.localeCompare(b.name, 'zh');
+  return kindRank(b) - kindRank(a) || a.name.localeCompare(b.name, 'zh');
+}
+
+/** 排序比较器（当前目录 / 全盘结果共用，保证两种范围排序语义一致） */
+function sortCmpFor(mode) {
+  return {
+    type: (a, b) => typeCmp(a, b, 1),
+    typeDesc: (a, b) => typeCmp(a, b, -1),
     nameAsc: (a, b) => a.name.localeCompare(b.name, 'zh'),
     nameDesc: (a, b) => b.name.localeCompare(a.name, 'zh'),
+    pathAsc: (a, b) => a.path.localeCompare(b.path, 'zh'),
+    pathDesc: (a, b) => b.path.localeCompare(a.path, 'zh'),
+    extAsc: (a, b) => cmpExt(a, b, 1),
+    extDesc: (a, b) => cmpExt(a, b, -1),
     sizeAsc: (a, b) => a.size - b.size,
     sizeDesc: (a, b) => b.size - a.size,
     modifiedAsc: (a, b) => a.modified - b.modified,
     modifiedDesc: (a, b) => b.modified - a.modified,
+    resAsc: (a, b) => cmpUnknownLast(itemDimPx(a), itemDimPx(b), 1),
+    resDesc: (a, b) => cmpUnknownLast(itemDimPx(a), itemDimPx(b), -1),
+    durAsc: (a, b) => cmpUnknownLast(itemDurSec(a), itemDurSec(b), 1),
+    durDesc: (a, b) => cmpUnknownLast(itemDurSec(a), itemDurSec(b), -1),
   }[mode] || ((a, b) => a.name.localeCompare(b.name, 'zh'));
-  state.filtered = [...list].sort(cmp);
+}
+
+/** 筛选（类型 + 搜索）+ 排序 → filtered */
+function applyFilter() {
+  const c = state.cfg ?? {};
+  const kind = c.filterKind || 'all';
+  const raw = ($('searchInput').value || '').trim();
+  syncSearchClear();
+
+  // 全盘范围：交给索引后端查询，结果复用同一套虚拟滚动/预览/右键
+  if (raw && c.searchScope === 'global') {
+    applyGlobalFilter(raw, kind);
+    return;
+  }
+  if (state.searchMode === 'global') {
+    // 退出全盘结果：恢复当前目录列表
+    state.searchMode = 'dir';
+    state.searchTotal = 0;
+    state.searchMs = 0;
+    if (state.currentDir) openDirectory(state.currentDir);
+    return;
+  }
+
+  const q = raw.toLowerCase();
+  let list = state.items;
+  // 类型筛选：文件夹同样参与过滤（只有"全部"才显示文件夹）
+  if (kind !== 'all') {
+    if (kind === 'folder') {
+      list = list.filter((it) => it.kind === 'folder');
+    } else if (kind === 'media') {
+      list = list.filter((it) => ['image', 'video', 'audio'].includes(it.kind));
+    } else {
+      list = list.filter((it) => catOf(it) === kind);
+    }
+  }
+  if (q) list = list.filter((it) => it.name.toLowerCase().includes(q));
+
+  state.filtered = [...list].sort(sortCmpFor(c.sortMode || 'type'));
   resetSelection();
   clearPreviewPool(); // 列表已变化：旧文件预览不再复用
   updateStats();
   renderVirtual();
+}
+
+// ═══════════════ 全盘搜索（NTFS 索引） ═══════════════
+let globalSearchSeq = 0;
+
+/** 文件分类（与后端 search.rs 的 cat 保持一致，目录标记/全盘共用） */
+const EXT_CATEGORY = {
+  program: ['exe', 'dll', 'msi', 'msix', 'bat', 'cmd', 'ps1', 'lnk', 'com', 'scr', 'jar', 'apk', 'appx'],
+  document: ['txt', 'md', 'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'csv', 'rtf', 'epub', 'json', 'xml', 'html', 'htm', 'log', 'ini', 'yaml', 'yml', 'srt', 'ass', 'vtt', 'reg'],
+  archive: ['zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz', 'iso', 'cab', 'tgz', 'zst', 'lzh'],
+};
+function catOf(item) {
+  if (item.kind === 'folder') return 'folder';
+  if (item.kind === 'image' || item.kind === 'video' || item.kind === 'audio') return item.kind;
+  const ext = (item.ext || (item.name.match(/\.([^.]+)$/) || [])[1] || '').toLowerCase();
+  for (const k of Object.keys(EXT_CATEGORY)) {
+    if (EXT_CATEGORY[k].includes(ext)) return k;
+  }
+  return 'other';
+}
+
+/** 查询全盘索引；只取一页（≤400），滚动与目录列表共用渲染路径 */
+async function applyGlobalFilter(raw, kind) {
+  // 索引按需加载：未就绪先触发加载，等 search-index 事件 ready 后再查
+  if (!state.searchReady) {
+    invoke('search_index_ensure')
+      .then(async (st) => {
+        state.searchStatus = st;
+        if (st.phase === 'ready') {
+          state.searchReady = true;
+          renderSearchIndexUI();
+          applyFilter();
+          return;
+        }
+        renderSearchIndexUI();
+        setStatus(st.message || '全盘索引未就绪', st.phase === 'error');
+        // 需要管理员权限时，按需提示提权重启（只提示一次）
+        if (st.phase === 'error' && !state.elevatePrompted) {
+          state.elevatePrompted = true;
+          if (await askConfirm('全盘搜索需要读取磁盘索引，是否以管理员身份重启 Rainver？')) {
+            invoke('search_elevate_and_restart').catch(() => {});
+          }
+        }
+      })
+      .catch(() => {});
+    // 索引未就绪：先清空列表，避免展示上一个目录的旧内容
+    state.searchMode = 'global';
+    state.items = [];
+    state.filtered = [];
+    state.searchTotal = 0;
+    state.searchMs = 0;
+    setStatus(state.searchStatus?.message || '正在加载全盘索引…');
+    updateStats();
+    renderVirtual();
+    return;
+  }
+  const pageSize = Math.max(50, Math.min(1000, Number(state.cfg?.searchPageSize) || 200));
+  const key = raw + '\u0000' + kind + '\u0000' + pageSize;
+  if (state.searchKey !== key) {
+    state.searchKey = key;
+    state.searchOffset = 0; // 关键词/类型/页大小变化 → 回到第一页
+  }
+  const offset = state.searchOffset || 0;
+  const mySeq = ++globalSearchSeq;
+  // 断开目录流式加载，避免 dir-chunk 继续覆盖搜索结果
+  dirChunkSeq++;
+  dirChunkDone = true;
+  const t0 = performance.now();
+  let page;
+  try {
+    page = await invoke('search_query', { query: raw, kind, offset, limit: pageSize });
+  } catch (e) {
+    if (mySeq !== globalSearchSeq) return;
+    state.searchMode = 'global';
+    state.items = [];
+    state.filtered = [];
+    state.searchTotal = 0;
+    state.searchMs = 0;
+    setStatus(`全盘搜索不可用：${e}`, true);
+    updateStats();
+    renderVirtual();
+    return;
+  }
+  if (mySeq !== globalSearchSeq) return;
+  // 页码越界（结果集变小）：回退到最后一页（只回退一次，避免死循环）
+  const lastOffset = page.total > 0
+    ? Math.floor((Math.min(page.total, page.reachable ?? page.total) - 1) / pageSize) * pageSize
+    : 0;
+  if (!page.items.length && page.total > 0 && offset > lastOffset) {
+    state.searchOffset = Math.max(0, lastOffset);
+    applyGlobalFilter(raw, kind);
+    return;
+  }
+  state.searchMode = 'global';
+  state.searchTotal = page.total;
+  state.searchReachable = page.reachable ?? page.total;
+  state.searchOffset = page.offset;
+  state.searchPageSize = pageSize;
+  state.searchMs = Math.round(performance.now() - t0);
+  state.items = page.items;
+  state.filtered = [...page.items].sort(sortCmpFor(state.cfg?.sortMode || 'nameAsc'));
+  resetSelection();
+  clearPreviewPool();
+  updateStats();
+  renderVirtual();
+}
+
+/** 搜索范围按钮文案与高亮（两个分栏同步） */
+function syncSearchScopeUI() {
+  const global = (state.cfg?.searchScope || 'dir') === 'global';
+  for (let i = 0; i < 2; i++) {
+    const btn = paneEls[i].get('searchScope');
+    if (!btn) continue;
+    btn.textContent = global ? '全盘' : '本目录';
+    btn.classList.toggle('is-global', global);
+    btn.title = global
+      ? '全盘搜索（用 NTFS 索引；点击切回本目录）'
+      : '仅搜索当前目录（点击切换为全盘）';
+  }
+}
+
+/** 1 分钟热缓存：离开全盘后延迟释放，短时间内切回可直接命中 */
+let indexIdleTimer = 0;
+function scheduleIndexIdleUnload() {
+  clearTimeout(indexIdleTimer);
+  indexIdleTimer = setTimeout(() => {
+    invoke('search_index_unload')
+      .then(() => { state.searchReady = false; renderSearchIndexUI(); })
+      .catch(() => {});
+  }, 60 * 1000);
+}
+
+/** 切换搜索范围并立即重新过滤 */
+function setSearchScope(next) {
+  state.cfg.searchScope = next;
+  state.searchOffset = 0;
+  state.searchKey = '';
+  syncSearchScopeUI();
+  saveCfg();
+  if (next === 'global') {
+    clearTimeout(indexIdleTimer); // 热缓存期内回到全盘：取消释放
+    // 只有切到全盘才加载索引（省内存）
+    invoke('search_index_ensure')
+      .then((st) => {
+        state.searchStatus = st;
+        state.searchReady = st.phase === 'ready';
+        renderSearchIndexUI();
+        if (state.searchReady) applyFilter();
+        else setStatus(state.searchStatus?.message || '正在加载全盘索引…');
+      })
+      .catch(() => {});
+  } else {
+    globalSearchSeq++;
+    // 1 分钟内再切回全盘走热缓存；超时后释放索引内存
+    scheduleIndexIdleUnload();
+  }
+  applyFilter();
+}
+
+/** 全盘结果 → 在本软件内跳到文件所在目录并选中（不调用资源管理器） */
+function revealItemDir(item) {
+  const dir = item.path.replace(/[\\/][^\\/]+$/, '');
+  state.cfg.searchScope = 'dir';
+  syncSearchScopeUI();
+  saveCfg();
+  $('searchInput').value = '';
+  state.searchMode = 'dir';
+  state.pendingReveal = item.path;
+  openDirectory(dir);
 }
 
 const kindRank = (it) => ({ folder: 0, image: 1, video: 2, audio: 3 }[it.kind] ?? 4);
@@ -414,6 +1207,38 @@ function resetSelection() {
 
 function updateStats() {
   const n = state.filtered.length;
+  if (state.searchMode === 'global') {
+    const mode = state.cfg?.sortMode || 'nameAsc';
+    const pageOnly = ['sizeAsc', 'sizeDesc', 'modifiedAsc', 'modifiedDesc', 'resAsc', 'resDesc', 'durAsc', 'durDesc'].includes(mode);
+    $('statCount').textContent =
+      `全盘命中 ${state.searchTotal ?? n} 项 · 本页 ${n} 项 · ${state.searchMs ?? 0}ms`
+      + (pageOnly ? ' · 大小/时间/分辨率/时长排序仅本页' : '');
+    $('statPath').textContent = '全盘搜索结果';
+    // 翻页控件（可翻页数受收集上限约束，显示总命中不受影响）
+    const size = state.searchPageSize || 200;
+    const reachable = state.searchReachable ?? state.searchTotal ?? 0;
+    const pages = Math.max(1, Math.ceil(reachable / size));
+    const cur = Math.min(pages, Math.floor((state.searchOffset || 0) / size) + 1);
+    const pager = $('searchPager');
+    if (pager) {
+      pager.hidden = false;
+      pager.title = `全盘命中 ${state.searchTotal ?? 0} 项 · 每页 ${size} 项`;
+      const inp = $('searchPageInput');
+      // 输入过程中不要覆盖用户正在编辑的页码
+      if (inp && document.activeElement !== inp) inp.value = String(cur);
+      $('searchPageInfo').textContent = `/ ${pages}`;
+      $('searchFirst').disabled = cur <= 1;
+      $('searchPrev').disabled = cur <= 1;
+      $('searchNext').disabled = cur >= pages;
+      $('searchLast').disabled = cur >= pages;
+    }
+    syncBottomPager();
+    updateSelStatus();
+    return;
+  }
+  const pager = $('searchPager');
+  if (pager) pager.hidden = true;
+  syncBottomPager();
   const dir = state.filtered.filter((i) => i.kind === 'folder').length;
   const img = state.filtered.filter((i) => i.kind === 'image').length;
   const vid = state.filtered.filter((i) => i.kind === 'video').length;
@@ -446,6 +1271,7 @@ function gridCols() {
 // 渲染签名：行范围/选中/尺寸等未变时（overscan 行内滚动、画廊纯滚动）
 // 跳过 innerHTML 全量重建 —— 滚动流畅度与预览视频存活的关键
 let lastRenderSig = '';
+let lastGallerySigBase = ''; // 画廊签名去掉容器宽度后的部分：仅宽度变化时原地重排而不重建
 let lastFilteredRef = null;
 
 /** 强制下次 renderVirtual 全量重建（缩略图缓存清理等签名感知不到的变化） */
@@ -471,32 +1297,57 @@ function galleryColW(size) {
   return Math.max(minH, minH + (maxH - minH) * t);
 }
 
-/** L80：缩放状态按视图独立（图标/列表用 thumbSize，画廊用 galleryThumbSize），共享同一滑块 */
+/** L80：缩放状态按视图独立（网格用 thumbSize / 列表用 listThumbSize / 画廊用 galleryThumbSize） */
 function activeThumbSize() {
-  return state.cfg?.viewMode === 'gallery'
-    ? (state.cfg.galleryThumbSize ?? 260)
-    : (state.cfg?.thumbSize ?? 160);
+  if (state.cfg?.viewMode === 'gallery') return state.cfg.galleryThumbSize ?? 260;
+  if (state.cfg?.viewMode === 'list') return state.cfg.listThumbSize ?? 48;
+  return state.cfg?.thumbSize ?? 160;
 }
 function setActiveThumbSize(v) {
   if (state.cfg.viewMode === 'gallery') state.cfg.galleryThumbSize = v;
+  else if (state.cfg.viewMode === 'list') state.cfg.listThumbSize = v;
   else state.cfg.thumbSize = v;
 }
 
-/** 缩放滑块可调范围（设置里可改，默认 60–240） */
+/** 缩放滑块可调范围（画廊沿用设置里的缩放范围；列表与图标视图各自独立且范围更大） */
 const zoomMin = () => state.cfg?.zoomMin ?? 60;
 const zoomMax = () => state.cfg?.zoomMax ?? 240;
+const LIST_ZOOM_MIN = 30;
+const LIST_ZOOM_MAX = 400;
+const GRID_ZOOM_MIN = 40;
+const GRID_ZOOM_MAX = 400;
+function activeZoomRange() {
+  if (state.cfg?.viewMode === 'list') return [LIST_ZOOM_MIN, LIST_ZOOM_MAX];
+  if (state.cfg?.viewMode === 'grid') return [GRID_ZOOM_MIN, GRID_ZOOM_MAX];
+  return [Math.min(zoomMin(), zoomMax()), Math.max(zoomMin(), zoomMax())];
+}
 function applyZoomRange() {
-  const zmin = Math.min(zoomMin(), zoomMax());
-  const zmax = Math.max(zoomMin(), zoomMax());
+  const [zmin, zmax] = activeZoomRange();
   const s = $('zoomSlider');
   s.min = zmin; s.max = zmax;
+  s.step = state.cfg?.viewMode === 'list' ? 2 : 10; // 列表行高需要更细的步进
   // 当前缩放值超出新范围时收拢
   const cur = activeThumbSize();
   const cl = Math.min(zmax, Math.max(zmin, cur));
   if (cl !== cur) { setActiveThumbSize(cl); s.value = cl; }
 }
+/** 列表行高（由缩放滑块控制；默认 48） */
+function listRowH() {
+  const v = Number(state.cfg?.listThumbSize);
+  return Math.max(LIST_ZOOM_MIN, Math.min(LIST_ZOOM_MAX, Number.isFinite(v) && v > 0 ? v : 48));
+}
+/** 列表缩略图边长（随行高缩放，同时受名称列宽度约束，保证文件名仍可见） */
+function listThumbPx(rowH = listRowH()) {
+  const nameCap = Math.max(48, listColWidth('name') - 100);
+  return Math.max(22, Math.min(320, Math.round(rowH - 12), nameCap));
+}
+/** 列表文字大小（随行高缩放，避免超大行时文字过小） */
+function listRowFontPx(rowH = listRowH()) {
+  return Math.round(Math.min(18, Math.max(13, rowH * 0.28)) * 100) / 100;
+}
 
 function renderVirtual() {
+  syncListHeader(); // 列表表头显隐 / 排序指示（网格与画廊视图下自动隐藏）
   const scrollTop = scroller.scrollTop;
   const viewH = scroller.clientHeight;
   const total = state.filtered.length;
@@ -554,11 +1405,13 @@ function renderVirtual() {
       }).catch(() => {});
     }
     lastRenderSig = 'empty';
+    lastGallerySigBase = '';
     return;
   }
 
   let html = '';
   let sig;
+  let sigBase = '';
   let vlog = '';
   if ((state.cfg?.viewMode ?? 'grid') === 'grid') {
     // L41：文件夹与媒体分离 —— 文件夹只渲染顶部紧凑小图标条，
@@ -607,12 +1460,12 @@ function renderVirtual() {
       + `<div id="gridLayer" style="transform:translateY(${folderH}px)">${cards}</div>`;
     vlog = `grid rebuild scroll=${scrollTop} viewH=${viewH} W=${W} h=${h} folderH=${folderH} rows[${startRow},${endRow})/${mediaRows} cols=${cols}`;
   } else if (state.cfg?.viewMode === 'list') {
-    const rowH = 48;
+    const rowH = listRowH();
     content.style.height = total * rowH + 'px';
     const start = Math.max(0, Math.floor(scrollTop / rowH) - overscan * 2);
     const end = Math.min(total, Math.ceil((scrollTop + viewH) / rowH) + overscan * 2);
-    sig = `l|${total}|${start}|${end}|${state.selVersion}|${overscan}|${state.cfg?.listViewMeta !== false ? 1 : 0}`;
-    for (let i = start; i < end; i++) html += listRow(state.filtered[i], i, i * rowH);
+    sig = `l|${total}|${start}|${end}|${state.selVersion}|${overscan}|${state.cfg?.listViewMeta !== false ? 1 : 0}|${rowH}`;
+    for (let i = start; i < end; i++) html += listRow(state.filtered[i], i, i * rowH, rowH);
   } else {
     // 画廊模式（L236）：行优先排列——先从左到右填满一行，再换行向下。
     // 卡片绝对定位（位置由 layoutGalleryNow 计算），无虚拟化。
@@ -627,13 +1480,23 @@ function renderVirtual() {
     state.filtered.forEach((it, i) => {
       if (it.kind === 'image' || it.kind === 'video' || it.kind === 'audio') tiles.push(galleryTile(it, i, colW));
     });
-    sig = `y|${total}|${state.selVersion}|${size}|${Math.round(content.clientWidth)}|${state.galleryVer || 0}`;
+    sigBase = `y|${total}|${state.selVersion}|${size}|${state.galleryVer || 0}`;
+    sig = `${sigBase}|${Math.round(content.clientWidth)}`;
     html = `<div class="gallery-rows">` + tiles.join('') + `</div>`;
 
   }
 
   // 签名未变：内容一致，跳过 DOM 重建（滚动零成本，预览视频原地存活）
   if (sig === lastRenderSig && state.filtered === lastFilteredRef) {
+    scheduleAutoPreviews();
+    return;
+  }
+  // 画廊只有容器宽度变化（进入/退出沉浸、进入表演、窗口宽度变化）：
+  // 不重建 DOM，原地重新排版即可，预览视频与控制条保持存活，不会回落成封面
+  if (sigBase && sigBase === lastGallerySigBase && state.filtered === lastFilteredRef) {
+    layoutGalleryNow();
+    content.style.height = ''; // 高度交还给 .gallery-rows，避免拉伸后滚动被钳制
+    lastRenderSig = sig;
     scheduleAutoPreviews();
     return;
   }
@@ -652,6 +1515,7 @@ function renderVirtual() {
   prefetchGallerySizes(); // 画廊：提前让视口外 10 张卡片按真实尺寸定型
   scheduleAutoPreviews();
   lastRenderSig = sig;
+  lastGallerySigBase = sigBase;
   lastFilteredRef = state.filtered;
   if (vlog) jsDiag(vlog);
 }
@@ -767,9 +1631,10 @@ function gridCard(item, idx, x, y) {
   </div>`;
 }
 
-function listRow(item, idx, y) {
+function listRow(item, idx, y, rowH = listRowH()) {
   const sel = state.selection.has(idx) ? ' selected' : '';
   const name = escapeHtml(item.name);
+  const thumbPx = listThumbPx(rowH);
   // L341：列表视图信息列（修改时间 / 分辨率 / 时长），设置项可整体关闭
   const meta = state.cfg?.listViewMeta !== false;
   let metaHtml = '';
@@ -779,18 +1644,46 @@ function listRow(item, idx, y) {
     const res = (w > 0 && h > 0) ? `${w}×${h}` : '';
     const dur = (item.kind === 'audio' || item.kind === 'video') ? fmtDur(item.duration) : '';
     metaHtml =
-      `<span class="opacity-40 text-xs w-[7.5rem] text-right">${item.kind === 'folder' ? '' : fmtDate(item.modified)}</span>` +
-      `<span class="opacity-40 text-xs w-20 text-right">${res}</span>` +
-      `<span class="opacity-50 text-xs w-14 text-right">${dur}</span>`;
+      `<span class="lr-cell lr-modified">${item.kind === 'folder' ? '' : fmtDate(item.modified)}</span>` +
+      `<span class="lr-cell lr-res">${res}</span>` +
+      `<span class="lr-cell lr-dur">${dur}</span>`;
   }
+  const ext = extOf(item);
   return `
-  <div class="media-row${sel}" data-idx="${idx}" style="position:absolute;left:0;right:0;top:${y}px">
-    ${thumbHtml(item, 'rounded-md', 'width:36px;height:36px;flex-shrink:0')}
-    <span class="flex-1 truncate" title="${name}">${name}</span>
+  <div class="media-row${sel}" data-idx="${idx}" style="position:absolute;left:0;right:0;top:${y}px;height:${rowH}px;font-size:${listRowFontPx(rowH)}px">
+    <div class="lr-name">${thumbHtml(item, 'rounded-md', `width:${thumbPx}px;height:${thumbPx}px;flex-shrink:0`)}<span class="lr-text" title="${name}">${name}</span></div>
+    <span class="lr-cell lr-path" title="${escapeAttr(item.path)}">${escapeHtml(item.path)}</span>
     ${metaHtml}
-    <span class="opacity-50 text-xs w-16 text-right">${item.kind === 'folder' ? '' : fmtSize(item.size)}</span>
-    <span class="opacity-40 text-xs w-14 text-right">${kindLabel(item.kind)}</span>
+    <span class="lr-cell lr-size">${item.kind === 'folder' ? '' : fmtSize(item.size)}</span>
+    <span class="lr-cell lr-ext">${ext ? escapeHtml(ext.toUpperCase()) : ''}</span>
+    <span class="lr-cell lr-kind"><span class="lr-kind-pill is-${item.kind}"><span class="lr-kind-ico">${kindIcon(item.kind)}</span><span class="lr-kind-text">${kindLabel(item.kind)}</span></span></span>
   </div>`;
+}
+
+/** 列表表头：显隐 + 排序指示（跟随当前聚焦分栏的视图与排序状态） */
+function syncListHeader() {
+  const header = $('listHeader');
+  if (!header) return;
+  const show = (state.cfg?.viewMode ?? 'grid') === 'list'
+    && (!!state.currentDir || state.filtered.length > 0);
+  header.hidden = !show;
+  if (!show) return;
+  const metaSig = state.cfg?.listViewMeta !== false ? 'm1' : 'm0';
+  if (header.dataset.sig !== metaSig) {
+    header.innerHTML = visibleListCols().map((c) => `
+    <div class="list-th is-${c.align || 'left'}" data-field="${c.field}" title="点击按「${c.label}」排序">
+      <span class="list-th-label">${c.label}</span>
+      <span class="list-th-arrow"></span>
+      <span class="list-col-resizer" data-col="${c.key}" title="拖动调整列宽 · 双击恢复默认"></span>
+    </div>`).join('');
+    header.dataset.sig = metaSig;
+  }
+  const { field, dir } = listSortInfo();
+  header.querySelectorAll('.list-th').forEach((th) => {
+    const on = th.dataset.field === field;
+    th.classList.toggle('is-sorted', on);
+    th.classList.toggle('desc', on && dir < 0);
+  });
 }
 
 // 画廊卡片：占位框按媒体宽高比（完整显示不裁剪）；文件名默认隐藏，悬浮显示在卡片顶部
@@ -1070,8 +1963,19 @@ function progressSet(path, sec) {
   progressDirty = true;
 }
 
+/** 播放完毕：清掉该文件的续播记录（进度归零），下次播放从开头开始 */
+function progressReset(path) {
+  if (!path || !(path in state.progress)) return;
+  delete state.progress[path];
+  progressDirty = true;
+}
+
 // ─── 进度条双向同步：画廊卡片 ↔ 表演卡片（同文件的进度 UI 与 seek 实时互相对齐） ───
-/** 找同文件的其他播放实例：画廊 auto-preview 卡片（dataset.src）+ 表演池视频（_perfPath），排除自身 */
+/** 元信息面板内嵌播放器实例（供卡片进度/状态同步共用） */
+let infoVideo = null;
+let infoVideoToken = 0;
+
+/** 找同文件的其他播放实例：画廊 auto-preview 卡片（dataset.src）+ 表演池视频（_perfPath）+ 元信息面板播放器，排除自身 */
 function peerVideosOf(path, srcVideo) {
   const out = [];
   for (const v of content.querySelectorAll('video.auto-preview')) {
@@ -1080,11 +1984,14 @@ function peerVideosOf(path, srcVideo) {
   for (const v of document.querySelectorAll('#perfOverlay video')) {
     if (v._perfPath === path && v !== srcVideo) out.push(v);
   }
+  if (infoVideo && infoVideo !== srcVideo && infoVideo.dataset.src === path && !out.includes(infoVideo)) {
+    out.push(infoVideo);
+  }
   return out;
 }
-/** 取视频对应进度条 UI（表演走 _perfCtrl，画廊走 thumb-box 内 .card-ctrl） */
+/** 取视频对应进度条 UI（表演走 _perfCtrl，画廊走 thumb-box，元信息面板走 info-media） */
 function seekUiOf(v) {
-  const c = v._perfCtrl || v.closest('.thumb-box');
+  const c = v._perfCtrl || v.closest('.thumb-box') || v.closest('.info-media');
   return c ? [c.querySelector('.player-seek-fill'), c.querySelector('.player-seek-knob')] : [];
 }
 function applySeekUi(v, p) {
@@ -1099,7 +2006,11 @@ function applySeekUi(v, p) {
 function peerSyncProgress(path, sec, dur, srcVideo) {
   if (!path || !(dur > 0) || !(sec >= 0)) return;
   const p = Math.max(0, Math.min(1, sec / dur));
+  // 覆盖层表演期间画廊背景被挂起：不再把播放头同步给画廊卡片，
+  // 否则暂停的卡片会因 seek 不断换帧（看起来像还在播放）并触发冻结帧重绘
+  const skipGallery = previewSuspend.perf;
   for (const v of peerVideosOf(path, srcVideo)) {
+    if (skipGallery && v.classList.contains('auto-preview')) continue;
     applySeekUi(v, p);
     if (v.paused && v.duration > 0 && Math.abs(v.currentTime - sec) > 1.5) {
       try { v.currentTime = sec; } catch { /* 忽略 */ }
@@ -1109,13 +2020,16 @@ function peerSyncProgress(path, sec, dur, srcVideo) {
 /** 用户在某处拖动进度结束：同文件其他实例（含表演中/画廊预览中）连播放头一起跳转 */
 function peerSeekApply(path, sec, srcVideo) {
   if (!path || !(sec >= 0)) return;
+  const skipGallery = previewSuspend.perf;
   for (const v of peerVideosOf(path, srcVideo)) {
+    if (skipGallery && v.classList.contains('auto-preview')) continue;
     if (v.duration > 0) {
       try { v.currentTime = sec; } catch { /* 忽略 */ }
       applySeekUi(v, Math.max(0, Math.min(1, sec / v.duration)));
     }
   }
-  progressSet(path, sec);
+  // 记录进度按原始时间轴（重封装预览片段带 startSec 偏移）
+  progressSet(path, sec + (Number(srcVideo?.dataset.startSec) || 0));
 }
 
 /** 立即落盘（隐藏/失焦/关闭预览/切目录等关键节点调用；平时由定时器节流） */
@@ -1159,9 +2073,27 @@ let autoPreviewTimer = null;
 const previewSuspend = { viewer: false, window: false, perf: false };
 const previewsSuspended = () => previewSuspend.viewer || previewSuspend.window || previewSuspend.perf;
 
+// 窗口挂起时记录元信息面板 / 表演模式的播放现场，回前台续播
+let infoSuspendWasPlaying = false;
+let perfWasRunningOnSuspend = false;
+
+// 预览器视频的窗口挂起快照：最小化/托盘会杀掉转码流，恢复时需要按记录点重建
+let viewerSuspendState = null; // { idx, path, sec, wasPlaying, wasTranscode }
+let viewerResuming = false;
+
 function pauseAllCardPreviews() {
+  clearTimeout(autoPreviewTimer); // 掐掉「滚动停止后恢复」的待触发回调，避免挂起期间再起播
   content.querySelectorAll('video.auto-preview').forEach((v) => v.pause());
 }
+
+// 覆盖层表演（瀑布流以外的所有模式）期间，画廊背景视频一律不允许播放：
+// 捕获阶段拦截 play 事件，任何遗留/异步路径把它拉起都会立刻暂停，杜绝后台解码泄漏
+content.addEventListener('play', (e) => {
+  const v = e.target;
+  if (previewSuspend.perf && v instanceof HTMLVideoElement && v.classList.contains('auto-preview')) {
+    v.pause();
+  }
+}, true);
 
 /** L37：仅暂停已完全离开视野（带 80px 余量）的预览，视野内播放不受影响 */
 function pauseOffscreenPreviews() {
@@ -1197,6 +2129,30 @@ function setWindowSuspension(on) {
   if (previewSuspend.window === on) return;
   previewSuspend.window = on;
   applyPreviewSuspension();
+  if (on) {
+    // 元信息面板内嵌视频：后台暂停，回到前台续播（用户原本暂停的不拉起）
+    infoSuspendWasPlaying = !!(infoVideo && !infoVideo.paused);
+    if (infoVideo) { try { infoVideo.pause(); } catch { /* 忽略 */ } }
+    // 表演模式：后台停止推进与弹卡视频，回前台继续
+    if (perf.active) {
+      perfWasRunningOnSuspend = !perf.paused;
+      if (perfWasRunningOnSuspend) {
+        perf.paused = true;
+        for (const e of perfVidPool.values()) { try { e.v.pause(); } catch { /* 忽略 */ } }
+      }
+    }
+  } else {
+    if (infoSuspendWasPlaying && infoVideo && infoVideo.isConnected) {
+      infoVideo.play().catch(() => { /* 浏览器拒绝时保持暂停 */ });
+    }
+    infoSuspendWasPlaying = false;
+    if (perfWasRunningOnSuspend && perf.active) {
+      perf.paused = false;
+      for (const e of perfVidPool.values()) { if (e.v.isConnected) e.v.play().catch(() => { /* 忽略 */ }); }
+      scheduleAutoPreviews();
+    }
+    perfWasRunningOnSuspend = false;
+  }
 }
 
 // 窗口是否活跃：最小化/被遮挡 → 否；Tauri 聚焦事件权威；未收到事件时退化为 DOM 判定
@@ -1208,7 +2164,50 @@ function windowActive() {
 }
 
 function syncWindowSuspension() {
-  setWindowSuspension(!windowActive());
+  const suspended = !windowActive();
+  setWindowSuspension(suspended);
+  if (!suspended) resumeViewerAfterSuspend();
+}
+
+/** 窗口恢复：按挂起前的记录重建预览器视频（用户主动暂停的不拉起） */
+async function resumeViewerAfterSuspend() {
+  const s = viewerSuspendState;
+  if (!s || viewerResuming) return;
+  viewerSuspendState = null;
+  if (viewerCurKind !== 'video' || $('viewer').classList.contains('hidden')) return;
+  const item = state.filtered[s.idx];
+  if (state.viewerIndex !== s.idx || !item || item.path !== s.path || !s.wasPlaying) return;
+  viewerResuming = true;
+  try {
+    if (s.wasTranscode) {
+      const seq = ++tcSeq; // 作废在途跳转，避免旧流覆盖
+      setStatus('恢复播放…', false);
+      const [info, port] = await Promise.all([
+        invoke('transcode_stream', { path: s.path, seekSecs: s.sec }),
+        invoke('get_file_server_port'),
+      ]);
+      if (seq !== tcSeq || state.viewerIndex !== s.idx) return;
+      activeEngine = info.engine;
+      tcTimeline = { offset: s.sec, duration: item.duration || 0 };
+      vVideo.src = `http://127.0.0.1:${port}/stream/${info.id}`;
+      vVideo.playbackRate = Number($('videoSpeed')?.value) || 1;
+      applyPlayLoop();
+      $('videoDur').textContent = fmtDur(tcTimeline.duration) || '0:00';
+      viewerMediaDur = tcTimeline.duration;
+      setStatus('', false);
+      vVideo.play().catch(() => {});
+      const engRow = $('infoBody').querySelector('[data-engine="1"] .break-all');
+      if (engRow) engRow.textContent = info.engine;
+    } else {
+      try { if (s.sec > 0) vVideo.currentTime = s.sec; } catch { /* 忽略 */ }
+      vVideo.play().catch(() => {});
+    }
+  } catch (e) {
+    console.error('[resume viewer] 恢复失败:', e);
+    setStatus(`恢复播放失败: ${e}`, true);
+  } finally {
+    viewerResuming = false;
+  }
 }
 
 // 兜底轮询：任何事件丢失都能在 1.5s 内纠正（含最小化后从任务栏恢复）
@@ -1246,6 +2245,8 @@ function poolPutPreview(path, v, ctrl) {
   const stale = previewPool.get(path);
   if (stale) {
     stale.v._revealCleanup?.();
+    stale.v._subLayer?.destroy();
+    stale.v._subLayer = null;
     stale.v.removeAttribute('src');
     stale.v.load();
   }
@@ -1255,6 +2256,8 @@ function poolPutPreview(path, v, ctrl) {
     const oldest = previewPool.keys().next().value;
     const e = previewPool.get(oldest);
     e.v._revealCleanup?.();
+    e.v._subLayer?.destroy();
+    e.v._subLayer = null;
     e.v.removeAttribute('src');
     e.v.load(); // 显式丢弃媒体资源，防止内存无限增长
     previewPool.delete(oldest);
@@ -1265,6 +2268,8 @@ function poolPutPreview(path, v, ctrl) {
 function clearPreviewPool() {
   for (const { v } of previewPool.values()) {
     v._revealCleanup?.();
+    v._subLayer?.destroy();
+    v._subLayer = null;
     v.removeAttribute('src');
     v.load();
   }
@@ -1277,10 +2282,19 @@ function detachPreview(v) {
   const ctrl = box?.querySelector('.card-ctrl') ?? null;
   const path = v.dataset.src;
   v.pause();
+  paintCardFreeze(v); // 回收前先冻结当前帧，卡片停在当时的画面上而不是默认封面
+  v._subLayer?.detach();
   v.remove();
   ctrl?.remove();
   // web-demuxer 路径的视频不入池（player 绑定特定文件），直接销毁
-  if (v._webPlayer) { v._revealCleanup?.(); v._webPlayer.destroy(); v._webPlayer = null; return; }
+  if (v._webPlayer) {
+    v._revealCleanup?.();
+    v._subLayer?.destroy();
+    v._subLayer = null;
+    v._webPlayer.destroy();
+    v._webPlayer = null;
+    return;
+  }
   // remux 尚未产出有效数据（快速滚走）→ 取消 Rust 端正在跑的 ffmpeg，释放 CPU/IO
   if (path && REMUX_EXTS.has((path.match(/\.([^.\\/]+)$/) || [])[1]?.toLowerCase()) && v.readyState < 2) {
     invoke('cancel_preview', { path }).catch(() => {});
@@ -1321,7 +2335,78 @@ async function playableVideoSrc(path) {
 
 const CARD_VOL_ON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/></svg>';
 const CARD_VOL_OFF = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M22 9l-6 6M16 9l6 6"/></svg>';
+const CARD_PLAY_ICO = '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>';
+const CARD_PAUSE_ICO = '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 5h4v14H7zM13 5h4v14h-4z"/></svg>';
+const CARD_EXPAND_ICO = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 3h7v7"/><path d="M21 3l-9 9"/><path d="M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"/></svg>';
+const CARD_BACK_ICO = '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M11 5v14l-9-7z"/><path d="M22 5v14l-9-7z"/></svg>';
+const CARD_FWD_ICO = '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M2 5v14l9-7z"/><path d="M13 5v14l9-7z"/></svg>';
 
+// 卡片预览倍速：与预览器一致的一组档位，localStorage 持久化（不进 cfg，避免动后端配置结构）
+const CARD_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2];
+let cardRateStored = Number(localStorage.getItem('cardRate')) || 1;
+if (!CARD_RATES.includes(cardRateStored)) cardRateStored = 1;
+const cardRateText = (r) => `${Number(Number(r).toFixed(2))}×`;
+
+/** 更新某张卡片控制条上的倍速读数（长按调速 / 全局倍速时同步显示） */
+function syncCardRateUi(v, rate) {
+  const ctrl = v._perfCtrl || v.closest('.thumb-box')?.querySelector('.card-ctrl');
+  const btn = ctrl?.querySelector('.card-ctl-rate');
+  if (btn) btn.textContent = cardRateText(rate);
+}
+
+/** 把全局卡片倍速应用到所有现存预览（含池中复用实例） */
+function applyCardRateGlobal() {
+  content.querySelectorAll('video.auto-preview').forEach((v) => {
+    v.playbackRate = cardRateStored;
+    syncCardRateUi(v, cardRateStored);
+  });
+  for (const e of previewPool.values()) {
+    e.v.playbackRate = cardRateStored;
+    const b = e.ctrl?.querySelector('.card-ctl-rate');
+    if (b) b.textContent = cardRateText(cardRateStored);
+  }
+  // 表演实例与元信息面板跟随全局卡片倍速
+  document.querySelectorAll('#perfOverlay video').forEach((v) => {
+    v.playbackRate = cardRateStored;
+    const b = v._perfCtrl?.querySelector('.card-ctl-rate');
+    if (b) b.textContent = cardRateText(cardRateStored);
+  });
+  if (infoVideo) infoVideo.playbackRate = cardRateStored;
+}
+
+/** 同步某实例控制条上的播放/暂停图标 */
+function syncCardPlayIcon(v) {
+  const ctrl = v._perfCtrl ||
+    v.closest('.thumb-box')?.querySelector('.card-ctrl') ||
+    v.closest('.info-media')?.querySelector('.card-ctrl');
+  const b = ctrl?.querySelector('.card-ctl-play');
+  if (b) b.innerHTML = v.paused ? CARD_PLAY_ICO : CARD_PAUSE_ICO;
+}
+
+/** 播放状态广播：同文件其他实例（画廊卡片 / 表演 / 元信息面板）跟随播放或暂停 */
+function peerPlayApply(path, playing, srcVideo) {
+  if (!path) return;
+  const skipGallery = previewSuspend.perf;
+  for (const v of peerVideosOf(path, srcVideo)) {
+    if (skipGallery && v.classList.contains('auto-preview')) continue;
+    v._userPaused = !playing;
+    try {
+      if (playing) { if (v.paused) v.play().catch(() => { /* 忽略 */ }); }
+      else if (!v.paused) v.pause();
+    } catch { /* 忽略 */ }
+    syncCardPlayIcon(v);
+  }
+}
+
+/** 画廊卡片播放时，把进度显示同步到元信息面板（面板暂停时才跟随，播放时以面板为准） */
+function syncInfoSeekFromPeer(srcVideo, p) {
+  const iv = infoVideo;
+  if (!iv || iv === srcVideo || !iv.dataset.src || iv.dataset.src !== srcVideo.dataset.src) return;
+  if (!iv.paused) return;
+  applySeekUi(iv, p);
+}
+
+/** 创建卡片控制条（播放键居中，左右两组控件） */
 function makeCardCtrl(v) {
   const ctrl = document.createElement('div');
   ctrl.className = 'card-ctrl';
@@ -1331,19 +2416,84 @@ function makeCardCtrl(v) {
       <div class="player-seek-knob"></div>
     </div>
     <div class="card-ctl-row">
-      <button class="card-ctl-btn" title="静音"></button>
-      <input type="range" min="0" max="100" value="0" class="player-vol card-vol" title="音量" />
+      <div class="card-ctl-left">
+        <button class="card-ctl-btn card-ctl-mute" title="静音"></button>
+        <input type="range" min="0" max="100" value="0" class="player-vol card-vol" title="音量" />
+      </div>
+      <div class="card-ctl-center">
+        <button class="card-ctl-btn card-ctl-back" title="快退"></button>
+        <button class="card-ctl-btn card-ctl-play" title="播放 / 暂停"></button>
+        <button class="card-ctl-btn card-ctl-fwd" title="快进"></button>
+      </div>
+      <div class="card-ctl-right">
+        <button class="card-ctl-btn card-ctl-sub" title="字幕开关">CC</button>
+        <button class="card-ctl-btn card-ctl-rate" title="倍速（点击切换，长按画面也可临时提速）"></button>
+        <button class="card-ctl-btn card-ctl-expand" title="在预览器中打开"></button>
+      </div>
     </div>`;
 
   const seek = ctrl.querySelector('.player-seek');
   const fill = ctrl.querySelector('.player-seek-fill');
   const knob = ctrl.querySelector('.player-seek-knob');
-  const muteBtn = ctrl.querySelector('.card-ctl-btn');
+  const playBtn = ctrl.querySelector('.card-ctl-play');
+  const rateBtn = ctrl.querySelector('.card-ctl-rate');
+  const muteBtn = ctrl.querySelector('.card-ctl-mute');
+  const expandBtn = ctrl.querySelector('.card-ctl-expand');
   const vol = ctrl.querySelector('.card-vol');
 
   const VOL_ON = CARD_VOL_ON;
   const VOL_OFF = CARD_VOL_OFF;
   const syncMuteIcon = () => { muteBtn.innerHTML = (v.muted || v.volume === 0) ? VOL_OFF : VOL_ON; };
+
+  // 用户手动暂停后，滚动停止的自动续播不再把它拉起（v._userPaused）
+  const syncPlayIcon = () => { playBtn.innerHTML = v.paused ? CARD_PLAY_ICO : CARD_PAUSE_ICO; };
+  playBtn.addEventListener('click', () => {
+    if (v.paused) { v._userPaused = false; v.play().catch(() => { /* 忽略 */ }); }
+    else { v._userPaused = true; v.pause(); }
+    // 状态同步：同文件其他实例（画廊卡片 / 表演 / 元信息面板）一起播放或暂停
+    peerPlayApply(v.dataset.src, !v.paused, v);
+  });
+  v.addEventListener('play', () => { v._userPaused = false; syncPlayIcon(); });
+  v.addEventListener('pause', syncPlayIcon);
+  syncPlayIcon();
+
+  // 快退 / 快进：步长与预览器跳转设置一致
+  const backBtn = ctrl.querySelector('.card-ctl-back');
+  const fwdBtn = ctrl.querySelector('.card-ctl-fwd');
+  const seekStep = Math.max(1, Number(state.cfg?.videoSeekStep) || 10);
+  backBtn.innerHTML = CARD_BACK_ICO;
+  fwdBtn.innerHTML = CARD_FWD_ICO;
+  backBtn.title = `快退 ${seekStep} 秒`;
+  fwdBtn.title = `快进 ${seekStep} 秒`;
+  const nudge = (dir) => {
+    if (!(v.duration > 0)) return;
+    const t = Math.min(v.duration - 0.05, Math.max(0, v.currentTime + dir * seekStep));
+    try { v.currentTime = t; } catch { /* 忽略 */ }
+  };
+  backBtn.addEventListener('click', () => nudge(-1));
+  fwdBtn.addEventListener('click', () => nudge(1));
+
+  // 倍速：点击按档位循环（全局生效，所有卡片/池中实例同步）
+  rateBtn.textContent = cardRateText(v.playbackRate || cardRateStored);
+  rateBtn.addEventListener('click', () => {
+    const i = CARD_RATES.indexOf(cardRateStored);
+    cardRateStored = CARD_RATES[(i + 1) % CARD_RATES.length] ?? 1;
+    localStorage.setItem('cardRate', String(cardRateStored));
+    applyCardRateGlobal();
+  });
+
+  // 在预览器中打开该文件（与双击行为互不冲突）
+  expandBtn.innerHTML = CARD_EXPAND_ICO;
+  expandBtn.addEventListener('click', () => {
+    const p = v.dataset.src;
+    const idx = state.filtered.findIndex((it) => it.path === p);
+    if (idx >= 0) openViewer(idx);
+  });
+
+  // 字幕开关：自动识别同目录字幕，点击即时显示 / 隐藏
+  const subBtn = ctrl.querySelector('.card-ctl-sub');
+  subBtn.addEventListener('click', () => { toggleCardSubtitle(v); });
+  syncCardSubUi(v);
 
   // 进度：点击 / 拖拽跳转
   const setFromPointer = (e) => {
@@ -1367,6 +2517,8 @@ function makeCardCtrl(v) {
     const p = v.currentTime / v.duration;
     fill.style.width = p * 100 + '%';
     knob.style.left = p * 100 + '%';
+    // 反向：画廊卡片播放时，元信息面板（暂停态）的进度条跟随显示
+    syncInfoSeekFromPeer(v, p);
     // 注意：画廊卡片是循环预览（loop），进度无权威语义——不向表演广播，
     // 否则 loop 回绕到 0 会把暂停中的表演视频拉回开头（表现为「播着播着从头播」）。
     // 反向只允许用户显式拖动（pointerup 的 peerSeekApply）影响表演。
@@ -1390,6 +2542,99 @@ function makeCardCtrl(v) {
   // 控件操作不触发卡片选中 / 双击打开
   for (const ev of ['pointerdown', 'click', 'dblclick']) ctrl.addEventListener(ev, (e) => e.stopPropagation());
   return ctrl;
+}
+
+// ─── 卡片视频长按倍速（与预览器一致）：按住 350ms → 2×；向上拖最高 4×；松开还原 ───
+let cardSpeedHold = null;
+
+/** 结束卡片长按倍速：还原按下前的播放速度 */
+function cardSpeedHoldEnd() {
+  if (!cardSpeedHold) return;
+  clearTimeout(cardSpeedHold.timer);
+  if (cardSpeedHold.active) {
+    const { v, prevRate } = cardSpeedHold;
+    v.playbackRate = prevRate;
+    syncCardRateUi(v, prevRate);
+  }
+  cardSpeedHold = null;
+}
+
+onPaneEl('content', 'pointerdown', (e) => {
+  if (e.button !== 0) return;
+  // 控件区域不参与（按钮/滑块/控制条）
+  if (e.target.closest('button, input, select, a, .card-ctrl')) return;
+  const v = e.target.closest('video.auto-preview');
+  if (!v) return;
+  cardSpeedHoldEnd();
+  cardSpeedHold = { timer: 0, active: false, startY: e.clientY, v, prevRate: v.playbackRate || cardRateStored };
+  cardSpeedHold.timer = setTimeout(() => {
+    if (!cardSpeedHold) return;
+    cardSpeedHold.active = true;
+    cardDragArm = null; // 长按成立后拖动只调速，不发起文件拖拽
+    v.playbackRate = 2;
+    syncCardRateUi(v, 2);
+  }, SPEED_HOLD_MS);
+});
+window.addEventListener('pointermove', (e) => {
+  if (!cardSpeedHold) return;
+  if (!cardSpeedHold.active) {
+    // 长按成立前就移动 → 按文件拖拽处理，放弃倍速
+    if (Math.abs(e.clientY - cardSpeedHold.startY) > 6) cardSpeedHoldEnd();
+    return;
+  }
+  const dy = cardSpeedHold.startY - e.clientY; // 向上为正
+  const rate = Math.min(4, Math.max(2, 2 + (dy / SPEED_DRAG_PX) * 2));
+  const v = cardSpeedHold.v;
+  if (Math.abs(v.playbackRate - rate) > 0.01) {
+    v.playbackRate = rate;
+    syncCardRateUi(v, rate);
+  }
+});
+window.addEventListener('pointerup', cardSpeedHoldEnd);
+window.addEventListener('pointercancel', cardSpeedHoldEnd);
+window.addEventListener('blur', cardSpeedHoldEnd);
+
+/**
+ * 卡片预览暂停帧冻结：把当前帧画到覆盖画布上。
+ * 暂停（或暂停中拖进度）、回收预览（关闭自动播放/上限收紧）、进入表演暂停时都要用，
+ * 否则卡片会回落成默认封面缩略图。
+ */
+function paintCardFreeze(v) {
+  if (!v.paused || !v.isConnected) return;
+  // 覆盖层表演期间画廊被模糊遮住且已暂停：不画冻结帧，
+  // 避免退出表演前反复重绘造成背景闪烁（退出后恢复播放，帧自然还在）
+  if (previewSuspend.perf) return;
+  if (!(v.readyState >= 2) || !(v.videoWidth > 0)) return;
+  const box = v.closest('.thumb-box');
+  if (!box || !box.clientWidth || !box.clientHeight) return;
+  let c = v._freezeCanvas;
+  if (!c) {
+    c = document.createElement('canvas');
+    c.className = 'card-freeze';
+    v._freezeCanvas = c;
+  }
+  if (c.parentElement !== box) box.appendChild(c);
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  c.width = Math.max(1, Math.round(box.clientWidth * dpr));
+  c.height = Math.max(1, Math.round(box.clientHeight * dpr));
+  // 与 video 的 object-fit: cover 对齐，居中裁剪绘制
+  const scale = Math.max(c.width / v.videoWidth, c.height / v.videoHeight);
+  const dw = v.videoWidth * scale, dh = v.videoHeight * scale;
+  try {
+    c.getContext('2d').drawImage(v, (c.width - dw) / 2, (c.height - dh) / 2, dw, dh);
+    c.classList.add('on');
+  } catch { /* 帧暂不可绘制时保留上一张冻结帧 */ }
+}
+
+function bindCardFrameFreeze(v) {
+  if (v._freezeBound) return;
+  v._freezeBound = true;
+  const paint = () => paintCardFreeze(v);
+  const clear = () => { v._freezeCanvas?.classList.remove('on'); };
+  v.addEventListener('pause', paint);
+  v.addEventListener('seeked', paint); // 暂停中拖动进度条：冻结帧跟着更新
+  v.addEventListener('play', clear);
+  v.addEventListener('emptied', clear);
 }
 
 /**
@@ -1424,10 +2669,89 @@ function armPreviewReveal(v) {
   v._revealCleanup = cleanup;
 }
 
+/** 同步卡片字幕按钮点亮态 */
+function syncCardSubUi(v) {
+  const ctrl = v._perfCtrl || v.closest('.thumb-box')?.querySelector('.card-ctrl');
+  const b = ctrl?.querySelector('.card-ctl-sub');
+  if (b) b.classList.toggle('on', !!v._subEnabled);
+}
+
+/** 加载并应用卡片字幕轨道（cues 在视频片段内按原始时间轴匹配） */
+async function applyCardSubtitle(v, track) {
+  if (!v._subLayer || !track) return false;
+  try {
+    const cues = await loadSubtitleCues(track, state.cfg?.subtitleEncoding);
+    if (!v._subLayer) return false;
+    v._subTrack = track;
+    v._subCues = cues;
+    v._subLayer.setCues(cues);
+    v._subEnabled = true;
+    v._subLayer.setEnabled(state.cfg?.subtitleEnabled !== false);
+    syncCardSubUi(v);
+    return true;
+  } catch (e) {
+    console.warn('[subtitle] 卡片字幕解析失败:', e);
+    return false;
+  }
+}
+
+/** 卡片自动加载字幕：仅当存在与视频同名的字幕时自动开启 */
+async function autoCardSubtitle(v) {
+  if (v._subInit || !v._subLayer) return;
+  v._subInit = true;
+  if (state.cfg?.subtitleAutoSelect === false) return;
+  const path = v.dataset.src;
+  const list = await detectSubtitles(path);
+  if (!v._subLayer || v.dataset.src !== path) return;
+  v._subList = list;
+  const best = pickBestSubtitle(list);
+  if (best) await applyCardSubtitle(v, best.path);
+}
+
+/** 设置变化后刷新卡片字幕（新开启时补自动识别当前可见卡片） */
+function refreshCardSubtitles() {
+  const on = state.cfg?.subtitleEnabled !== false && state.cfg?.subtitleCardEnabled !== false;
+  content.querySelectorAll('video.auto-preview').forEach((v) => {
+    if (!v._subLayer) return;
+    if (on && !v._subInit) autoCardSubtitle(v);
+    else if (!on) v._subLayer.setEnabled(false);
+    else if (v._subEnabled) v._subLayer.setEnabled(true);
+    syncCardSubUi(v);
+  });
+}
+
+/** 卡片 CC 按钮：无字幕时自动找同目录字幕，找不到给出提示 */
+async function toggleCardSubtitle(v) {
+  if (!v._subLayer) return;
+  if (v._subEnabled) {
+    v._subEnabled = false;
+    v._subLayer.setEnabled(false);
+    syncCardSubUi(v);
+    return;
+  }
+  if (!v._subList) {
+    v._subList = await detectSubtitles(v.dataset.src);
+    if (!v._subLayer) return;
+  }
+  const track = v._subTrack || pickBestSubtitle(v._subList)?.path || v._subList[0]?.path || '';
+  if (!track) { showTopToast('该视频目录下未找到字幕', 1400); return; }
+  if (!v._subCues || v._subTrack !== track) {
+    const ok = await applyCardSubtitle(v, track);
+    if (!ok) showTopToast('字幕加载失败', 1600);
+    return;
+  }
+  v._subLayer.setCues(v._subCues);
+  v._subEnabled = true;
+  v._subLayer.setEnabled(state.cfg?.subtitleEnabled !== false);
+  syncCardSubUi(v);
+}
+
 async function attachCardPreview(box, path) {
   if (!box.isConnected) return;
   // 等待期间限制可能已收紧：超出上限则放弃本次挂载
   if (content.querySelectorAll('video.auto-preview').length >= autoPreviewLimit()) return;
+  // 同卡片换新视频：清掉上一段预览留下的冻结帧，避免盖住新画面
+  box.querySelectorAll('.card-freeze').forEach((c) => c.remove());
 
   const ext = (path.match(/\.([^.\\/]+)$/) || [])[1]?.toLowerCase() || '';
   const needsExt = REMUX_EXTS.has(ext);
@@ -1440,7 +2764,22 @@ async function attachCardPreview(box, path) {
   v.loop = true;
   v.playsInline = true;
   v.preload = 'metadata';
+  v.playbackRate = cardRateStored; // 卡片倍速（与预览器一样记忆上次选择）
+  bindCardFrameFreeze(v);          // 暂停时冻结当前帧，避免回落到封面
 
+  // 字幕覆盖层：位于视频之上、控制条之下（字号按卡片高度自适应）
+  const subEl = document.createElement('div');
+  subEl.className = 'subtitle-layer sub-hidden';
+  const subTxt = document.createElement('div');
+  subTxt.className = 'subtitle-text';
+  subEl.appendChild(subTxt);
+  box.appendChild(subEl);
+  v._subLayer = new SubtitleLayer(v, subEl, {
+    card: true,
+    getTime: () => (Number(v.dataset.startSec) || 0) + (v.currentTime || 0)
+  });
+
+  const abortSub = () => { v._subLayer?.destroy(); v._subLayer = null; };
   if (needsExt) {
     // mkv/ts 等：用 ffmpeg 截取 30~120s 短片段 remux 为 mp4（有缓存，几百毫秒）
     // 不再使用 web-demuxer（WASM 实例开销大，多卡片并发会拖垮主线程）
@@ -1452,11 +2791,11 @@ async function attachCardPreview(box, path) {
         start: startSec > 0 ? startSec : null,
         seconds: null
       });
-      if (!box.isConnected) return;
+      if (!box.isConnected) { abortSub(); return; }
       v.dataset.startSec = String(startSec);
       v.src = convertFileSrc(playPath);
     } catch {
-      if (!box.isConnected) return;
+      if (!box.isConnected) { abortSub(); return; }
       v.dataset.startSec = '0';
       v.src = convertFileSrc(path); // 回退原文件（浏览器可能恰好支持）
     }
@@ -1465,8 +2804,9 @@ async function attachCardPreview(box, path) {
     v.src = convertFileSrc(path);
   }
 
-  if (!box.isConnected) return;
+  if (!box.isConnected) { abortSub(); return; }
   if (content.querySelectorAll('video.auto-preview').length >= autoPreviewLimit()) {
+    abortSub();
     return;
   }
 
@@ -1492,10 +2832,20 @@ async function attachCardPreview(box, path) {
     startSec = Number(v.dataset.startSec) || 0;
     progressSet(path, startSec + v.currentTime);
   });
-  if (!previewsSuspended()) v.play().catch(() => { /* 静音播放失败则保留缩略图 */ });
+  if (!previewsSuspended()) {
+    // 新挂载的预览也要满足「可见比例」阈值才起播，避免刚露一角就开始播
+    const vr = rectVisibleRatio(box.getBoundingClientRect(), scroller.getBoundingClientRect());
+    if (vr > 0 && vr >= cardPlayVisibleRatio()) v.play().catch(() => { /* 静音播放失败则保留缩略图 */ });
+  }
   armPreviewReveal(v); // 首帧上屏前透明，下方缩略图兜底，杜绝黑块闪烁
   box.appendChild(v);
   box.appendChild(makeCardCtrl(v));
+  // 池中复用的暂停视频：把冻结帧画布一并挂回新卡片
+  if (v.paused && v._freezeCanvas?.classList.contains('on')) box.appendChild(v._freezeCanvas);
+  // 自动识别并显示同名字幕（设置可关闭）
+  if (state.cfg?.subtitleEnabled !== false && state.cfg?.subtitleCardEnabled !== false) {
+    autoCardSubtitle(v);
+  }
 }
 
 
@@ -1555,8 +2905,13 @@ function setupAutoPreviews() {
       // 起播统一由 resumeVisiblePreviews
       previewPool.delete(c.path);
       armPreviewReveal(pooled.v);
+      // 清掉可能残留的其他冻结帧（同卡片上一段预览留下的），保留本视频自己的
+      c.box.querySelectorAll('.card-freeze').forEach((n) => { if (n !== pooled.v._freezeCanvas) n.remove(); });
       c.box.appendChild(pooled.v);
       if (pooled.ctrl) c.box.appendChild(pooled.ctrl);
+      if (pooled.v.paused && pooled.v._freezeCanvas?.classList.contains('on')) c.box.appendChild(pooled.v._freezeCanvas);
+      pooled.v._subLayer?.attachTo(c.box);
+      syncCardSubUi(pooled.v);
       continue;
     }
     if (created >= NEW_PREVIEWS_PER_TICK) { deferred = true; break; }
@@ -1568,17 +2923,34 @@ function setupAutoPreviews() {
   resumeVisiblePreviews();
 }
 
-/** L37：按可见性对齐预览 —— 视野内播放、视野外暂停（滚动停止/挂载后统一调用） */
+/** 卡片自动播放的最小可见比例（0~1）：设置项「进入视口可见比例」，默认 20% */
+function cardPlayVisibleRatio() {
+  const pct = Number(state.cfg?.cardPlayVisiblePct);
+  const p = Number.isFinite(pct) ? pct : 20;
+  return Math.min(1, Math.max(0, p / 100));
+}
+
+/** rect 在视口（可带外扩带）内的可见高度占比 */
+function rectVisibleRatio(r, view) {
+  if (!(r.height > 0)) return 0;
+  const overlap = Math.min(r.bottom, view.bottom) - Math.max(r.top, view.top);
+  return overlap > 0 ? overlap / r.height : 0;
+}
+
+/** L37：按可见性对齐预览 —— 可见比例达标播放、不足则暂停（滚动停止/挂载后统一调用） */
 function resumeVisiblePreviews() {
   if (previewsSuspended()) return;
 
   const view = scroller.getBoundingClientRect();
   const m = perfPlayMargin();
+  const band = { top: view.top - m, bottom: view.bottom + m };
+  const need = cardPlayVisibleRatio();
   for (const v of content.querySelectorAll('video.auto-preview')) {
-    const r = v.getBoundingClientRect();
-    const visible = r.bottom >= view.top - m && r.top <= view.bottom + m;
+    const vr = rectVisibleRatio(v.getBoundingClientRect(), band);
+    const visible = vr > 0 && vr >= need;
     if (visible) {
-      if (v.paused) v.play().catch(() => {});
+      // 用户手动点了卡片暂停的，不自动拉起
+      if (v.paused && !v._userPaused) v.play().catch(() => {});
     } else if (!v.paused) {
       v.pause();
     }
@@ -1694,12 +3066,21 @@ function loadThumbForNode(node) {
         .filter((c) => c && !['skeleton', 'audio-thumb', 'folder-thumb'].includes(c))
         .join(' ') || 'thumb';
       if (n.dataset.idx !== undefined) img.dataset.idx = n.dataset.idx;
+      // 关键：占位节点上的尺寸样式（列表行内联宽高）必须带到替换后的 img，
+      // 否则懒加载完成后 img 会按原图尺寸撑开，表现为图标/缩略图错位乱码，滚动重绘才恢复。
+      const placeholderStyle = n.getAttribute('style');
+      if (placeholderStyle) img.setAttribute('style', placeholderStyle);
       img.onload = () => { if (n.isConnected) n.replaceWith(img); };
       img.onerror = () => { /* 保留骨架占位 */ };
       img.src = t.url;
     });
     const it = state.items.find((m) => m.path === path);
-    if (it && t.duration) it.duration = t.duration;
+    if (it) {
+      // 回填元数据：列表视图「分辨率 / 时长」列排序需要
+      if (t.duration) it.duration = t.duration;
+      if (t.w) it.width = t.w;
+      if (t.h) it.height = t.h;
+    }
   });
 }
 
@@ -1814,15 +3195,23 @@ function prefetchGallerySizes() {
 
 
 // ═══════════════ 元信息面板 ═══════════════
-async function showInfo(idx) {
+async function showInfo(idx, opts = {}) {
   const item = state.filtered[idx];
   const body = $('infoBody');
-  if (!item) { body.innerHTML = ''; return; }
+  disposeInfoVideo(); // 切换选中项先停止上一段播放
+  if (!item) { body.innerHTML = ''; body.dataset.infoPath = ''; return; }
+  // 预览器打开时面板被全屏覆盖：视频只显示封面，避免与预览器同时出声
+  const viewerOpen = !$('viewer').classList.contains('hidden');
+  const showPlayer = item.kind === 'video' && !viewerOpen;
+  const myPath = item.path;
   const rows = [
     ['文件名', item.name],
+    ['路径', item.path],
     ['类型', kindLabel(item.kind)],
   ];
   if (item.kind !== 'folder') {
+    const ext = extOf(item);
+    if (ext) rows.push(['扩展名', ext.toUpperCase()]);
     rows.push(['大小', fmtSize(item.size)]);
   }
   rows.push(['修改时间', new Date(item.modified * 1000).toLocaleString()]);
@@ -1832,20 +3221,34 @@ async function showInfo(idx) {
   if (item.title) rows.push(['标题', item.title]);
   if (item.artist) rows.push(['艺术家', item.artist]);
   if (item.album) rows.push(['专辑', item.album]);
-  // 文件夹没有缩略图/元信息可查：只显示基础信息
-  const cover = item.kind === 'folder'
-    ? `<div class="rounded-xl overflow-hidden mb-3 border border-white/20 dark:border-white/10">
+  // 文件夹没有缩略图/元信息可查：只显示基础信息；视频直接内嵌播放器
+  let cover;
+  if (item.kind === 'folder') {
+    cover = `<div class="rounded-xl overflow-hidden mb-3 border border-white/20 dark:border-white/10">
          <div class="w-full aspect-square folder-thumb" style="border-radius:0">${FOLDER_ICO}</div>
-       </div>`
-    : `<div class="rounded-xl overflow-hidden mb-3 border border-white/20 dark:border-white/10">
+       </div>`;
+  } else if (showPlayer) {
+    cover = `<div id="infoPlayer" class="info-media rounded-xl overflow-hidden mb-3 border border-white/20 dark:border-white/10"></div>`;
+  } else {
+    cover = `<div class="rounded-xl overflow-hidden mb-3 border border-white/20 dark:border-white/10">
          <div id="infoCover" class="skeleton w-full aspect-square"></div>
        </div>`;
+  }
   body.innerHTML = cover +
-    rows.map(([k, v]) => `
-      <div class="flex gap-2 text-sm"${k === '播放引擎' ? ' data-engine="1"' : ''}>
+    rows.map(([k, v]) => {
+      // 路径可点击打开所在目录；其余值可直接选中复制
+      const val = k === '路径'
+        ? `<span class="break-all info-path-link" data-info-path="${escapeAttr(String(v))}" title="点击打开所在目录">${escapeHtml(String(v))}</span>`
+        : `<span class="break-all">${escapeHtml(String(v))}</span>`;
+      return `
+      <div class="flex gap-2 text-sm" data-info-k="${escapeAttr(k)}"${k === '播放引擎' ? ' data-engine="1"' : ''}>
         <span class="opacity-50 w-16 shrink-0">${k}</span>
-        <span class="break-all">${escapeHtml(String(v))}</span>
-      </div>`).join('');
+        ${val}
+      </div>`;
+    }).join('');
+  body.dataset.infoPath = myPath; // 异步元信息回来时校验面板仍是该文件
+
+  if (item.kind === 'video' && showPlayer) mountInfoVideo(item, opts.suppressAutoplay === true, idx);
 
   if (item.kind === 'folder') return; // 无媒体元信息
 
@@ -1856,11 +3259,13 @@ async function showInfo(idx) {
       info = await invoke('get_media_info', { path: item.path, kind: item.kind });
       state.infoCache.set(item.path, info);
     }
+    if (body.dataset.infoPath !== myPath) return; // 已切换文件
     if (info.duration) { addInfoRow('时长', fmtDur(info.duration)); item.duration = info.duration; }
     // 编码信息到达后重算引擎标签（容器可直连但编码浏览器不解时需改判为转码）
     if (item.kind === 'video') {
       const er = body.querySelector('[data-engine="1"] .break-all');
       if (er) er.textContent = engineLabel(item.path, idx);
+      if (info.videoCodec) addInfoRow('视频编码', info.videoCodec);
     }
     if (info.width && item.kind === 'image') addInfoRow('尺寸', `${info.width} × ${info.height}`);
     if (info.title) addInfoRow('标题', info.title);
@@ -1880,10 +3285,32 @@ async function showInfo(idx) {
       }
     }
   } catch { /* 保留基础信息 */ }
+
+  // 追加更详细的媒体属性（帧率 / 音视频编码 / 码率）：探测结果按路径缓存
+  if (item.kind === 'video' || item.kind === 'audio') {
+    if (body.dataset.infoPath !== myPath) return;
+    let props = state.propsCache.get(myPath);
+    if (!props) {
+      try {
+        props = await invoke('get_media_props', { path: myPath, kind: item.kind });
+        state.propsCache.set(myPath, props);
+      } catch { props = null; }
+    }
+    if (props && body.dataset.infoPath === myPath) {
+      if (props.frameRate) addInfoRow('帧率', `${props.frameRate} fps`);
+      if (props.videoCodec) addInfoRow('视频编码', props.videoCodec);
+      if (props.audioCodec) addInfoRow('音频编码', props.audioCodec);
+      const br = props.bitrate ? parseFloat(props.bitrate) : 0;
+      if (br) addInfoRow('码率', `${Math.round(br)} kbps`);
+    }
+  }
 }
 
 /** 元信息面板封面：完整显示（contain），不裁剪不拉伸 */
 function setInfoCover(url) {
+  // 视频：封面作为 poster（未起播前显示，避免黑块）
+  const v = document.getElementById('infoVideo');
+  if (v) v.poster = url;
   const cv = $('infoBody').querySelector('#infoCover');
   if (!cv) return;
   cv.classList.remove('skeleton');
@@ -1896,9 +3323,231 @@ function setInfoCover(url) {
 
 
 function addInfoRow(k, v) {
-  $('infoBody').insertAdjacentHTML('beforeend',
-    `<div class="flex gap-2 text-sm"><span class="opacity-50 w-16 shrink-0">${k}</span><span class="break-all">${escapeHtml(String(v))}</span></div>`);
+  const body = $('infoBody');
+  // 去重：基础信息里已有的字段不再重复追加
+  if ([...body.querySelectorAll('[data-info-k]')].some((el) => el.dataset.infoK === k)) return;
+  body.insertAdjacentHTML('beforeend',
+    `<div class="flex gap-2 text-sm" data-info-k="${escapeAttr(k)}"><span class="opacity-50 w-16 shrink-0">${k}</span><span class="break-all">${escapeHtml(String(v))}</span></div>`);
 }
+
+// ─── 元信息面板内嵌视频：播放控件复用画廊卡片样式 ───
+/** 停止并释放元信息面板里的视频 */
+function disposeInfoVideo() {
+  const v = infoVideo;
+  infoVideo = null;
+  infoVideoToken++;
+  syncInfoVolumeUI(); // 回到配置音量显示
+  if (!v) return;
+  clearTimeout(v._ctrlTimer);
+  try { v.pause(); } catch { /* 忽略 */ }
+  v.removeAttribute('src');
+  try { v.load(); } catch { /* 忽略 */ }
+}
+
+/** 在元信息面板挂载视频播放器（mkv/ts 等走预览重封装，控件与卡片一致） */
+async function mountInfoVideo(item, suppressAutoplay = false, idx = -1) {
+  const host = document.getElementById('infoPlayer');
+  if (!host) return;
+  // 面板隐藏（或沉浸模式）时不挂载：避免后台解码/出声，展开面板时会重建
+  const panel = document.getElementById('infoPanel');
+  if (!panel || panel.classList.contains('hidden') || panel.offsetParent === null) return;
+  const token = ++infoVideoToken;
+  const v = document.createElement('video');
+  v.id = 'infoVideo';
+  v.className = 'info-video';
+  v.dataset.src = item.path;
+  v.dataset.startSec = '0';
+  v.playsInline = true;
+  v.preload = 'metadata';
+  v.volume = Math.min(1, Math.max(0, (state.cfg?.infoVolume ?? 50) / 100));
+  v.muted = state.cfg?.infoMuted !== false;
+  v.playbackRate = cardRateStored;
+
+  const loading = document.createElement('div');
+  loading.className = 'info-media-loading';
+  loading.textContent = '加载预览…';
+  host.appendChild(v);
+  host.appendChild(loading);
+  v.addEventListener('loadedmetadata', () => {
+    if (token !== infoVideoToken) return;
+    loading.remove();
+    // 直连文件从记忆进度续播；重封装预览片段已在后端从该位置起播
+    const startBase = Number(v.dataset.startSec) || 0;
+    if (!startBase) {
+      const saved = progressGet(item.path);
+      if (saved > 0 && v.duration > 0 && saved < v.duration - 0.5) {
+        try { v.currentTime = saved; } catch { /* 忽略 */ }
+      }
+    }
+  }, { once: true });
+  v.addEventListener('error', () => {
+    if (token === infoVideoToken) loading.textContent = '预览不可用';
+  }, { once: true });
+
+  const ctrl = makeCardCtrl(v);
+  ctrl.classList.add('info-ctrl');
+  host.appendChild(ctrl);
+  // 控制条自动隐藏：指针活动时显示；播放中空闲 2s 隐藏；暂停时常显
+  const showCtrl = () => { host.classList.add('ctrl-show'); clearTimeout(v._ctrlTimer); };
+  const scheduleCtrlHide = () => {
+    clearTimeout(v._ctrlTimer);
+    if (!v.paused) v._ctrlTimer = setTimeout(() => host.classList.remove('ctrl-show'), 2000);
+  };
+  const bumpCtrl = () => { showCtrl(); scheduleCtrlHide(); };
+  host.addEventListener('pointerenter', bumpCtrl);
+  host.addEventListener('pointermove', bumpCtrl);
+  host.addEventListener('pointerleave', () => {
+    clearTimeout(v._ctrlTimer);
+    if (!v.paused) host.classList.remove('ctrl-show');
+  });
+  v.addEventListener('pause', showCtrl);
+  v.addEventListener('play', bumpCtrl);
+  showCtrl();
+  scheduleCtrlHide();
+  // 面板播放不做循环，播完后播放键恢复为「播放」
+  v.addEventListener('ended', () => {
+    const b = ctrl.querySelector('.card-ctl-play');
+    if (b) b.innerHTML = CARD_PLAY_ICO;
+  });
+  infoVideo = v;
+  // 音量变化（含浏览器自动播放策略强制静音）同步到面板头部控件
+  v.addEventListener('volumechange', () => { if (token === infoVideoToken) syncInfoVolumeUI(); });
+  syncInfoVolumeUI();
+
+  // 双击视频卡片在预览器中打开
+  host.addEventListener('dblclick', (e) => {
+    if (e.target.closest('.card-ctrl')) return; // 控制条上的双击不触发
+    if (idx >= 0 && idx < state.filtered.length && state.filtered[idx]?.path === item.path) {
+      openViewer(idx);
+    }
+  });
+
+  // 进度同步：面板播放时向画廊卡片 / 表演实例广播进度，并按原始时间轴记录续播进度
+  let lastSyncTick = 0;
+  v.addEventListener('timeupdate', () => {
+    if (!(v.duration > 0)) return;
+    const now = performance.now();
+    if (now - lastSyncTick < 500) return;
+    lastSyncTick = now;
+    peerSyncProgress(item.path, v.currentTime, v.duration, v);
+    progressSet(item.path, (Number(v.dataset.startSec) || 0) + v.currentTime);
+  });
+
+  // 与画廊卡片一致的取流策略：非常规容器先重封装成 mp4 预览片段（从记忆进度起播）
+  const ext = (item.path.match(/\.([^.\\/]+)$/) || [])[1]?.toLowerCase() || '';
+  const resumeSec = Math.max(0, progressGet(item.path) || 0);
+  let src = convertFileSrc(item.path);
+  if (REMUX_EXTS.has(ext)) {
+    try {
+      const playPath = await invoke('get_preview_path', {
+        path: item.path,
+        start: resumeSec > 0 ? resumeSec : null,
+        seconds: null
+      });
+      if (token !== infoVideoToken || !v.isConnected) return;
+      v.dataset.startSec = String(resumeSec);
+      src = convertFileSrc(playPath);
+    } catch { /* 回退原文件（浏览器可能恰好支持） */ }
+  }
+  if (token !== infoVideoToken || !v.isConnected) return;
+  v.src = src;
+
+  // 「自动播放」按钮开启时：选中视频即起播（被拦截则静音重试）
+  if (!suppressAutoplay && state.cfg?.infoAutoplay === true) {
+    const play = () => {
+      if (token !== infoVideoToken || !v.isConnected) return;
+      const broadcast = () => peerPlayApply(item.path, true, v);
+      v.play().then(broadcast).catch(() => {
+        if (!v.muted) { v.muted = true; v.play().then(broadcast).catch(() => { /* 忽略 */ }); }
+      });
+    };
+    if (v.readyState >= 2) play();
+    else v.addEventListener('canplay', play, { once: true });
+  }
+}
+
+/** 同步元信息面板「自动播放」按钮状态 */
+function syncInfoAutoplayBtn() {
+  const b = $('infoAutoplayBtn');
+  if (!b) return;
+  const on = state.cfg?.infoAutoplay === true;
+  b.classList.toggle('on', on);
+  b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  b.title = on ? '已开启：选中视频时自动播放（点击关闭）' : '已关闭：选中视频时点击播放（点击开启自动播放）';
+}
+
+// 元信息面板独立按钮：是否自动播放选中的视频（持久化）
+$('infoAutoplayBtn').addEventListener('click', () => {
+  if (!state.cfg) return;
+  state.cfg.infoAutoplay = state.cfg?.infoAutoplay !== true;
+  syncInfoAutoplayBtn();
+  // 开启时若当前已选中视频且处于暂停，立即起播
+  if (state.cfg.infoAutoplay && infoVideo && infoVideo.paused && infoVideo.src) {
+    infoVideo.play().catch(() => {
+      if (!infoVideo.muted) { infoVideo.muted = true; infoVideo.play().catch(() => { /* 忽略 */ }); }
+    });
+  }
+  saveCfg();
+});
+
+// 元信息面板音量：滑竿在左、按钮开启/静音（持久化）
+function infoVolumeState() {
+  return infoVideo
+    ? { muted: infoVideo.muted, volume: infoVideo.volume }
+    : {
+        muted: state.cfg?.infoMuted !== false,
+        volume: Math.min(1, Math.max(0, (state.cfg?.infoVolume ?? 50) / 100))
+      };
+}
+
+function syncInfoVolumeUI() {
+  const { muted, volume } = infoVolumeState();
+  const b = $('infoMuteBtn');
+  if (b) {
+    b.classList.toggle('on', !muted);
+    b.innerHTML = (muted ? CARD_VOL_OFF : CARD_VOL_ON) + '<span>音量</span>';
+    b.title = muted ? '开启音量' : '静音';
+  }
+  const s = $('infoVolume');
+  if (s && document.activeElement !== s) s.value = String(Math.round(volume * 100));
+}
+
+$('infoVolume').addEventListener('input', () => {
+  if (!state.cfg) return;
+  const val = Math.min(100, Math.max(0, Number($('infoVolume').value) || 0));
+  state.cfg.infoVolume = val;
+  if (val > 0) state.cfg.infoMuted = false; // 拖动滑竿即开启音量
+  if (infoVideo) {
+    infoVideo.volume = val / 100;
+    if (val > 0) infoVideo.muted = false;
+  }
+  syncInfoVolumeUI();
+});
+$('infoVolume').addEventListener('change', () => saveCfg());
+$('infoMuteBtn').addEventListener('click', () => {
+  if (!state.cfg) return;
+  const currentlyMuted = infoVideo ? infoVideo.muted : state.cfg.infoMuted !== false;
+  const enable = currentlyMuted; // 点击后目标：开启音量
+  state.cfg.infoMuted = !enable;
+  if (enable && (state.cfg.infoVolume ?? 50) <= 0) state.cfg.infoVolume = 50;
+  if (infoVideo) {
+    infoVideo.muted = !enable;
+    if (enable) infoVideo.volume = (state.cfg.infoVolume ?? 50) / 100;
+  }
+  syncInfoVolumeUI();
+  saveCfg();
+});
+
+// 元信息面板：点击路径在系统资源管理器中打开所在目录并选中文件
+$('infoBody').addEventListener('click', (e) => {
+  const link = e.target.closest('.info-path-link');
+  if (!link) return;
+  if (String(window.getSelection?.() || '').trim()) return; // 正在选择文本时不跳转
+  const p = link.dataset.infoPath;
+  if (!p) return;
+  e.preventDefault();
+  invoke('reveal_path', { path: p }).catch(() => { /* 权限/路径异常时忽略 */ });
+});
 
 // ═══════════════ 专业播放器控制 ═══════════════
 const vVideo = $('viewerVideo');
@@ -1939,6 +3588,7 @@ async function doSeekTranscode(sec) {
   const idx = state.viewerIndex;
   const item = state.filtered[idx];
   if (!item) return;
+  viewerSuspendState = null; // 用户主动跳转：旧的挂起现场作废
   const seq = ++tcSeq;
   const wasPlaying = !vVideo.paused;
   vVideo.pause();
@@ -2020,6 +3670,18 @@ function initSeekDrag(seekEl, onChange) {
 function toggleVideoPlay() {
   if (vVideo.paused) vVideo.play().catch(() => {}); else vVideo.pause();
   showVideoBar(); // 用户主动暂停/播放时亮出控制条
+}
+
+/** 预览器视频快进/快退：转码流重启转码跳转，直连流直接改 currentTime */
+function seekViewerBy(delta) {
+  const dur = tcDur();
+  const curPos = tcTimeline ? tcCur() : (vVideo.currentTime || 0);
+  const target = Math.max(0, curPos + delta);
+  if (tcTimeline) {
+    if (dur) seekTranscode(Math.min(target, dur - 0.5));
+  } else if (vVideo.duration) {
+    vVideo.currentTime = Math.min(target, vVideo.duration);
+  }
 }
 
 
@@ -2128,6 +3790,7 @@ async function toggleAppFullscreen() {
 }
 $('videoFull').addEventListener('click', viewerFullscreenAction); // L136：播放控件全屏=播放全屏
 $('btnFull').addEventListener('click', toggleAppFullscreen); // LOGO 旁：全局全屏
+$('btnDual').addEventListener('click', () => setDualPane(!dual.enabled)); // 双栏视图
 
 // L136-139：明确「全局全屏」与「播放全屏」两种模式（都是真全屏、隐藏任务栏，判断不同）。
 // 打开预览时记录窗口基准状态 viewerFsPrev：
@@ -2368,6 +4031,9 @@ function pickAfterEnded() {
 }
 /** vVideo ended 统一入口 */
 function handlePlaybackEnded() {
+  // 播完的视频进度归零：否则切到下一项/下次回到该项时会按结尾位置续播，
+  // 表现为刚起播就结束、列表切换错乱
+  progressReset(viewerItemPath());
   const n = pickAfterEnded();
   if (n >= 0) openViewer(n, true);
   else syncPlayIcon($('videoPlay'), true);
@@ -3358,6 +5024,10 @@ function cleanupExternalAudio() {
 
 // ═══════════════ 画廊预览 ═══════════════
 async function openViewer(idx, quiet = false) {
+  // 进入预览器：收起搜索历史面板，避免它浮在预览器之上
+  hideSearchHistory();
+  const si = $('searchInput');
+  if (si) si.blur();
   if (idx < 0 || idx >= state.filtered.length) return;
   if (perf.active) return; // 表演中不打开预览器
   // 音频走独立播放模块（不进预览层；面板可收起，继续后台播放）
@@ -3373,6 +5043,7 @@ async function openViewer(idx, quiet = false) {
   idx = target;
   const prevViewerIdx = state.viewerIndex;
   state.viewerIndex = idx;
+  viewerSuspendState = null; // 切换文件：作废旧的挂起现场
   const item = state.filtered[idx];
   // L90：仅首次打开（预览层之前是隐藏的）才短暂亮出悬浮控件；切换文件不唤醒
   const wasHidden = $('viewer').classList.contains('hidden');
@@ -3398,6 +5069,16 @@ async function openViewer(idx, quiet = false) {
   // 新内容首帧就绪后再遮盖，做到接近 0 帧切换
   const prevKind = viewerCurKind;
   viewerCurKind = item.kind;
+  // 字幕：非视频项一律隐藏字幕层并收起面板
+  if (item.kind !== 'video') {
+    viewerSubList = [];
+    viewerSubTrack = '';
+    viewerSubOn = false;
+    viewerSubLayer.setCues([]);
+    viewerSubLayer.setEnabled(false);
+    toggleSubtitlePanel(false);
+    syncViewerSubUi();
+  }
   $('videoBar').classList.add('hidden');
   $('imgDock').classList.add('hidden'); // L233：停靠区仅图片模式显示
   resetImageTransform(); // 翻转/旋转/缩放/平移为视图级状态，切换项即复位
@@ -3460,11 +5141,23 @@ async function openViewer(idx, quiet = false) {
     }
   } else if (item.kind === 'video') {
     jsDiag(`openViewer video idx=${idx} name=${item.name} meta=${item.width}x${item.height}`);
+    // 先清掉上一项字幕，识别结果返回后再套用
+    viewerSubOn = false;
+    viewerSubTrack = '';
+    viewerSubList = [];
+    viewerSubLayer.setCues([]);
+    viewerSubLayer.setEnabled(false);
+    syncViewerSubUi();
+    loadViewerSubtitle(item.path); // 自动识别同目录字幕
     syncPlayIcon($('videoPlay'), true);
     const autoplay = state.cfg?.videoAutoplay !== false;
     const ext = (item.path.match(/\.([^.\\/]+)$/) || [])[1]?.toLowerCase() || '';
     const needsExt = TRANSCODE_EXTS.has(ext);
     clearTranscodeState(); // 复位转码流时间轴（新项按需重建）
+    // 进度读数先归零：切换期间不残留上一项的进度（上一条播完停在 100%）
+    $('videoSeekFill').style.width = '0%';
+    $('videoSeekKnob').style.left = '0%';
+    $('videoCur').textContent = '0:00';
 
     if (webPlayer) { webPlayer.destroy(); webPlayer = null; }
     // 清场桥接：视频→视频先冻结旧帧；图片→视频保留旧图片层。
@@ -3591,7 +5284,18 @@ async function openViewer(idx, quiet = false) {
 function closeViewer() {
   jsDiag('closeViewer');
   prefetchClear();
+  speedHoldEnd();   // 长按倍速进行中关闭：还原播放速度
+  hideViewerOsd();
+  // 字幕：收起独立面板并清空当前图层（下次打开重新识别）
+  toggleSubtitlePanel(false);
+  viewerSubOn = false;
+  viewerSubTrack = '';
+  viewerSubList = [];
+  viewerSubLayer.setCues([]);
+  viewerSubLayer.setEnabled(false);
+  syncViewerSubUi();
   viewerCurKind = null;
+  viewerSuspendState = null; // 关闭预览：挂起现场一并作废
   hideVideoFreeze();
   clearTimeout(zoomBadgeTimer);
   clearTimeout(zoomBadgeHideTimer);
@@ -3666,6 +5370,8 @@ function closeViewer() {
       viewerSavedScroll = null;
     }
   }
+  // 预览器关闭后重建元信息面板（有选中项时恢复内嵌播放器，但不自动起播）
+  if (state.selected >= 0) showInfo(state.selected, { suppressAutoplay: true });
 }
 
 
@@ -3849,7 +5555,7 @@ viewerNextSide.addEventListener('mouseleave', () => hideSideArrowsSoon());
 // L98/L106：双击视频或图片 → 全屏；再次双击退出返回预览器（控件/面板区域不触发）
 $('viewerStage').addEventListener('dblclick', (e) => {
   if ($('viewer').classList.contains('hidden')) return;
-  if (e.target.closest('button, input, select, a, #videoBar, #viewerPlaylist, #viewerTopFloat, #imgDock')) return;
+  if (e.target.closest('button, input, select, a, #videoBar, #viewerPlaylist, #viewerTopFloat, #imgDock, #subtitlePanel')) return;
   const item = state.filtered[state.viewerIndex];
   if (item?.kind !== 'video' && item?.kind !== 'image') return;
   e.preventDefault();
@@ -3865,7 +5571,7 @@ $('viewerStage').addEventListener('pointerdown', (e) => {
   if (e.button !== 0) return;
   // 全屏（播放全屏/全局全屏/沉浸）下禁止拖动窗口：整屏窗口被拖出位置会露出桌面/破坏全屏
   if (viewerFsActive || appFsActive || document.body.classList.contains('immersive')) return;
-  if (e.target.closest('button, input, select, a, #videoBar, #viewerPlaylist, #viewerTopFloat, #imgDock')) return;
+  if (e.target.closest('button, input, select, a, #videoBar, #viewerPlaylist, #viewerTopFloat, #imgDock, #subtitlePanel')) return;
   const onVideo = e.target === $('viewerVideo');
   if (!(e.target === $('viewerStage') || onVideo || inViewerUpper(e))) return;
   viewerWinDrag = { x: e.clientX, y: e.clientY };
@@ -3874,16 +5580,103 @@ window.addEventListener('pointermove', (e) => {
   if (!viewerWinDrag) return;
   if (Math.abs(e.clientX - viewerWinDrag.x) < 6 && Math.abs(e.clientY - viewerWinDrag.y) < 6) return;
   viewerWinDrag = null;
+  speedHoldEnd(); // 进入窗口拖动：取消尚未成立的长按倍速，避免拖窗中途误触发
   win.startDragging().catch(() => {});
 });
 window.addEventListener('pointerup', () => { viewerWinDrag = null; });
 window.addEventListener('pointercancel', () => { viewerWinDrag = null; });
 
-// ─── 滚轮 —— 图片：Ctrl+缩放 / 普通切换文件；视频：按设置切换文件 ───
+// ─── 预览器 OSD（键盘调音量 / 长按倍速时浮现） ───
+const OSD_ICO_VOL = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9 9 0 0 1 0 13"/></svg>';
+const OSD_ICO_SPEED = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 17a9 9 0 1 1 15 0"/><path d="M12 13l4-3.5"/><circle cx="12" cy="13" r="1.4" fill="currentColor" stroke="none"/></svg>';
+const viewerOsdEl = $('viewerOsd');
+let viewerOsdTimer = 0;
+
+/** 显示 OSD；sticky=true 时不自动消失（长按倍速期间持续显示） */
+function showViewerOsd(icon, label, value, sticky = false) {
+  if (!viewerOsdEl) return;
+  viewerOsdEl.innerHTML = `<span class="osd-ico">${icon}</span>`
+    + `<span class="osd-label">${label}</span><span class="osd-val">${value}</span>`;
+  viewerOsdEl.classList.add('on');
+  clearTimeout(viewerOsdTimer);
+  if (!sticky) viewerOsdTimer = setTimeout(() => viewerOsdEl.classList.remove('on'), 900);
+}
+function hideViewerOsd() {
+  clearTimeout(viewerOsdTimer);
+  viewerOsdEl?.classList.remove('on');
+}
+/** ↑/↓ 调音量时的 OSD 读数 */
+function viewerVolumeOsd(pct) {
+  showViewerOsd(OSD_ICO_VOL, '音量', `${pct}%`);
+}
+function viewerSpeedOsd(rate) {
+  const txt = (Math.round(rate * 10) / 10).toFixed(1).replace(/\.0$/, '') + '×';
+  showViewerOsd(OSD_ICO_SPEED, '倍速', txt, true);
+}
+
+// ─── 长按左键倍速：按住不动 350ms → 2×；向上拖平滑增至 4×，向下拖回到 2×；松开还原 ───
+const SPEED_HOLD_MS = 350;
+const SPEED_DRAG_PX = 140; // 向上拖动该距离完成 2× → 4×
+let speedHold = null;      // { timer, active, startY, prevRate }
+
+/** 结束倍速手势：还原按住前的播放速度 */
+function speedHoldEnd() {
+  if (!speedHold) return;
+  clearTimeout(speedHold.timer);
+  if (speedHold.active) {
+    // 按住期间已切到别的文件则不改新视频的速度
+    if (viewerItemPath() === speedHold.path) vVideo.playbackRate = speedHold.prevRate;
+    hideViewerOsd();
+  }
+  speedHold = null;
+}
+
+$('viewerStage').addEventListener('pointerdown', (e) => {
+  if (e.button !== 0) return;
+  if ($('viewer').classList.contains('hidden')) return;
+  if (vVideo.classList.contains('hidden')) return; // 仅视频模式
+  // 控件区域不参与（按钮/进度条/播放列表/顶部悬浮层）
+  if (e.target.closest('button, input, select, a, #videoBar, #viewerPlaylist, #viewerTopFloat, #imgDock, #subtitlePanel')) return;
+  if (e.target !== vVideo && e.target !== $('viewerStage')) return;
+  speedHoldEnd();
+  speedHold = {
+    timer: 0, active: false, startY: e.clientY,
+    prevRate: vVideo.playbackRate || 1, path: viewerItemPath()
+  };
+  speedHold.timer = setTimeout(() => {
+    if (!speedHold) return;
+    speedHold.active = true;
+    viewerWinDrag = null; // 与窗口拖动互斥：长按成立后拖动只调速，不拖窗口
+    vVideo.playbackRate = 2;
+    viewerSpeedOsd(2);
+  }, SPEED_HOLD_MS);
+});
+window.addEventListener('pointermove', (e) => {
+  if (!speedHold) return;
+  if (!speedHold.active) {
+    // 长按成立前就移动 → 按窗口拖动/双击处理，放弃倍速
+    if (Math.abs(e.clientY - speedHold.startY) > 6) speedHoldEnd();
+    return;
+  }
+  const dy = speedHold.startY - e.clientY; // 向上为正
+  const rate = Math.min(4, Math.max(2, 2 + (dy / SPEED_DRAG_PX) * 2));
+  if (Math.abs(vVideo.playbackRate - rate) > 0.01) {
+    vVideo.playbackRate = rate;
+    viewerSpeedOsd(rate);
+  }
+});
+window.addEventListener('pointerup', speedHoldEnd);
+window.addEventListener('pointercancel', speedHoldEnd);
+window.addEventListener('blur', speedHoldEnd);
+
+// ─── 滚轮 —— 仅光标位于画面（视频/图片）上时切换文件 / 缩放图片 ───
+// 播放列表、控制条、字幕设置面板、图片缩放条等区域保留原生滚轮行为
 $('viewerStage').addEventListener('wheel', (e) => {
   if ($('viewer').classList.contains('hidden')) return;
   const item = state.filtered[state.viewerIndex];
   if (!item) return;
+  const overMedia = e.target === vVideo || e.target === $('viewerImg');
+  if (!overMedia) return;
   if (item.kind === 'image') {
     e.preventDefault();
     if (e.ctrlKey || e.metaKey) zoomImageAt(e, e.deltaY < 0 ? 1.12 : 1 / 1.12);
@@ -4214,6 +6007,438 @@ $('viewer').addEventListener('mousemove', (e) => {
 // 暂停时常显由 hideVideoBarSoon（videoMode && paused）保证。
 bindVideoBar();
 
+// ═══════════════ 字幕：预览器图层 / 独立设置面板 / 设置页 ═══════════════
+const viewerSubLayer = new SubtitleLayer(vVideo, $('viewerSubtitle'), { getTime: () => tcCur() });
+let viewerSubList = [];
+let viewerSubTrack = '';
+let viewerSubOn = false;
+/** 每个视频用户手动选择的字幕（'' = 关闭）；仅本次运行记忆 */
+const viewerSubPrefs = new Map();
+
+const SUB_DEFAULTS = {
+  subtitleEnabled: true,
+  subtitleAutoSelect: true,
+  subtitleCardEnabled: true,
+  subtitleEncoding: 'auto',
+  subtitleFontFamily: 'Microsoft YaHei UI, Microsoft YaHei, PingFang SC, sans-serif',
+  subtitleFontStyle: 'normal',
+  subtitleFontSize: 32,
+  subtitleFontWeight: 600,
+  subtitleColor: '#ffffff',
+  subtitleOpacity: 1,
+  subtitleStrokeWidth: 1,
+  subtitleStrokeColor: '#000000',
+  subtitleBgColor: '#000000',
+  subtitleBgOpacity: 0.45,
+  subtitleBgRadius: 8,
+  subtitleBgPadding: 3,
+  subtitleShadow: 3,
+  subtitleBottom: 8,
+  subtitleAlign: 'center',
+  subtitleMaxWidth: 88,
+  subtitleLineHeight: 1.3,
+  subtitleLetterSpacing: 0,
+  subtitleDelay: 0,
+  subtitleCardFontScale: 100,
+};
+
+/** 样式预设：一键切换常用字幕观感 */
+const SUB_PRESETS = {
+  classic: { subtitleColor: '#ffffff', subtitleStrokeWidth: 2, subtitleStrokeColor: '#000000', subtitleBgOpacity: 0, subtitleShadow: 4, subtitleBgRadius: 8 },
+  simple: { subtitleColor: '#ffffff', subtitleStrokeWidth: 0, subtitleBgOpacity: 0.66, subtitleBgRadius: 8, subtitleBgPadding: 3, subtitleShadow: 0 },
+  cinema: { subtitleColor: '#ffe082', subtitleStrokeWidth: 1, subtitleStrokeColor: '#000000', subtitleBgOpacity: 0, subtitleShadow: 3 },
+  neon: { subtitleColor: '#7dd3fc', subtitleStrokeWidth: 2, subtitleStrokeColor: '#0ea5e9', subtitleBgOpacity: 0.35, subtitleBgRadius: 10, subtitleShadow: 8 },
+  capsule: { subtitleColor: '#ffffff', subtitleStrokeWidth: 0, subtitleBgOpacity: 0.75, subtitleBgRadius: 14, subtitleBgPadding: 7, subtitleShadow: 0 },
+};
+
+/** 生成字幕控制项（p 为 id 前缀；panel=true 用于预览器面板） */
+function subtitleControlsHtml(p, panel) {
+  const id = (s) => `${p}${s}`;
+  const row = (label, ctrl) => panel
+    ? `<div class="sub-row"><label>${label}</label><div class="sub-ctl">${ctrl}</div></div>`
+    : `<div class="settingsRow"><label>${label}</label><div class="flex items-center gap-2 flex-1 justify-end">${ctrl}</div></div>`;
+  const range = (key, min, max, step) =>
+    `<input id="${id(key)}" type="range" min="${min}" max="${max}" step="${step}"${panel ? '' : ' class="w-48"'} />`;
+  const toggle = (key) => `<button id="${id(key)}" class="settingsToggle"></button>`;
+  const sel = (key, opts) =>
+    `<select id="${id(key)}" class="settingsSelect${panel ? '' : ' w-44'}">${opts}</select>`;
+  const section = (t) => panel
+    ? `<div class="sub-section">${t}</div>`
+    : `<div class="settingsGroup"><span>${t}</span></div>`;
+
+  const fontOpts = [
+    ['Microsoft YaHei UI, Microsoft YaHei, PingFang SC, sans-serif', '微软雅黑'],
+    ['SimHei, Microsoft YaHei, sans-serif', '黑体'],
+    ['SimSun, serif', '宋体'],
+    ['KaiTi, STKaiti, serif', '楷体'],
+    ['Segoe UI, sans-serif', 'Segoe UI'],
+    ['Arial, Helvetica, sans-serif', 'Arial'],
+    ['Consolas, monospace', 'Consolas'],
+  ].map(([v, t]) => `<option value="${v}">${t}</option>`).join('');
+  const presetOpts = [
+    ['custom', '自定义'],
+    ['classic', '经典（白字黑边）'],
+    ['simple', '简约（黑底白字）'],
+    ['cinema', '电影（暖黄字）'],
+    ['neon', '霓虹（蓝色描边）'],
+    ['capsule', '胶囊（圆角底色）'],
+  ].map(([v, t]) => `<option value="${v}">${t}</option>`).join('');
+
+  const rows = [];
+  if (panel) {
+    rows.push(row('字幕轨道', `<select id="${id('Track')}" class="settingsSelect" style="max-width:190px"></select>`));
+    rows.push(row('显示字幕', toggle('Enabled')));
+    rows.push(row('自动选择同名字幕', toggle('Auto')));
+    rows.push(row('字幕延迟', `
+      <button id="${id('DelayMinus')}" class="sub-mini">-0.5s</button>
+      <span id="${id('DelayVal')}" class="sub-val">0.0s</span>
+      <button id="${id('DelayPlus')}" class="sub-mini">+0.5s</button>
+      <button id="${id('DelayReset')}" class="sub-mini">重置</button>`));
+  } else {
+    rows.push(row('显示字幕（总开关）', toggle('Enabled')));
+    rows.push(row('自动选择同名字幕', toggle('Auto')));
+  }
+  rows.push(row('样式预设', sel('Preset', presetOpts)));
+  rows.push(section('文字'));
+  rows.push(row('字体', sel('Font', fontOpts)));
+  rows.push(row('字体样式', sel('FontStyle', '<option value="normal">常规</option><option value="italic">斜体</option>')));
+  rows.push(row('字号', `${range('Size', 12, 72, 1)}<span id="${id('SizeVal')}" class="sub-val"></span>`));
+  rows.push(row('字重', sel('Weight', '<option value="400">常规</option><option value="600">半粗</option><option value="700">粗体</option><option value="900">特粗</option>')));
+  rows.push(row('文字颜色', `<input id="${id('Color')}" type="color" class="w-9 h-6 rounded bg-transparent border-0 cursor-pointer" />`));
+  rows.push(row('文字不透明度', `${range('Opacity', 0, 100, 1)}<span id="${id('OpacityVal')}" class="sub-val"></span>`));
+  rows.push(row('描边宽度', `${range('Stroke', 0, 6, 0.5)}<span id="${id('StrokeVal')}" class="sub-val"></span><input id="${id('StrokeColor')}" type="color" class="w-9 h-6 rounded bg-transparent border-0 cursor-pointer" />`));
+  rows.push(section('背景'));
+  rows.push(row('背景颜色', `<input id="${id('BgColor')}" type="color" class="w-9 h-6 rounded bg-transparent border-0 cursor-pointer" />`));
+  rows.push(row('背景不透明度', `${range('BgOpacity', 0, 100, 1)}<span id="${id('BgOpacityVal')}" class="sub-val"></span>`));
+  rows.push(row('背景圆角', `${range('Radius', 0, 24, 1)}<span id="${id('RadiusVal')}" class="sub-val"></span>`));
+  rows.push(row('背景内边距', `${range('Pad', 0, 20, 1)}<span id="${id('PadVal')}" class="sub-val"></span>`));
+  rows.push(row('文字阴影', `${range('Shadow', 0, 12, 1)}<span id="${id('ShadowVal')}" class="sub-val"></span>`));
+  rows.push(section('位置'));
+  rows.push(row('底部距离', `${range('Bottom', 0, 40, 1)}<span id="${id('BottomVal')}" class="sub-val"></span>`));
+  rows.push(row('最大宽度', `${range('MaxWidth', 40, 100, 1)}<span id="${id('MaxWidthVal')}" class="sub-val"></span>`));
+  rows.push(row('对齐方式', sel('Align', '<option value="center">居中</option><option value="left">左对齐</option><option value="right">右对齐</option>')));
+  rows.push(row('行高', `${range('LineHeight', 1, 2, 0.05)}<span id="${id('LineHeightVal')}" class="sub-val"></span>`));
+  rows.push(row('字间距', `${range('LetterSpacing', -2, 10, 0.5)}<span id="${id('LetterSpacingVal')}" class="sub-val"></span>`));
+  rows.push(section('其他'));
+  rows.push(row('字幕编码', sel('Encoding', '<option value="auto">自动检测</option><option value="utf-8">UTF-8</option><option value="gbk">GBK / GB18030</option><option value="utf-16le">UTF-16 LE</option><option value="utf-16be">UTF-16 BE</option>')));
+  rows.push(row('卡片显示字幕', toggle('Card')));
+  rows.push(row('卡片字号缩放', `${range('CardScale', 50, 200, 5)}<span id="${id('CardScaleVal')}" class="sub-val"></span>`));
+  rows.push(`<div class="${panel ? 'sub-actions' : 'flex justify-end pt-1'}"><button id="${id('Reset')}" class="settingsBtn">恢复默认</button></div>`);
+  return rows.join('');
+}
+
+/** 设置页/面板控件 → cfg 的通用绑定 */
+function bindSubtitleControls(p, panel) {
+  const el = (s) => $(p + s);
+  if (!el('Reset')) return;
+
+  const commit = () => {
+    setSubtitleConfig(state.cfg);
+    refreshCardSubtitles();
+    syncViewerSubUi();
+    saveCfg();
+  };
+  const bindToggle = (key, apply) => {
+    const b = el(key);
+    if (!b) return;
+    b.addEventListener('click', () => {
+      const next = !b.classList.contains('on');
+      b.classList.toggle('on', next);
+      apply(next);
+      commit();
+    });
+  };
+  const bindColor = (key, cfgKey) => {
+    const n = el(key);
+    if (!n) return;
+    n.addEventListener('input', () => { state.cfg[cfgKey] = n.value; commit(); });
+  };
+  const bindSelect = (key, cfgKey, numeric) => {
+    const n = el(key);
+    if (!n) return;
+    n.addEventListener('change', () => {
+      state.cfg[cfgKey] = numeric ? Number(n.value) : n.value;
+      commit();
+      const preset = el('Preset');
+      if (preset && key !== 'Preset') preset.value = 'custom';
+    });
+  };
+  const bindRange = (key, cfgKey, fmt, transform) => {
+    const n = el(key);
+    if (!n) return;
+    n.addEventListener('input', () => {
+      const raw = Number(n.value);
+      state.cfg[cfgKey] = transform ? transform(raw) : raw;
+      const lab = el(key + 'Val');
+      if (lab) lab.textContent = fmt ? fmt(raw) : String(raw);
+      commit();
+      const preset = el('Preset');
+      if (preset) preset.value = 'custom';
+    });
+  };
+
+  bindToggle('Enabled', (on) => {
+    if (panel) {
+      if (!on) {
+        viewerSubOn = false;
+        viewerSubLayer.setEnabled(false);
+      } else {
+        // 在预览器主动开启字幕时，同步打开总开关（避免按钮无反应）
+        if (state.cfg.subtitleEnabled === false) state.cfg.subtitleEnabled = true;
+        const t = viewerSubTrack || pickBestSubtitle(viewerSubList)?.path || viewerSubList[0]?.path || '';
+        if (!t) { showTopToast('未找到字幕文件', 1400); return; }
+        if (viewerSubTrack !== t || !viewerSubLayer.cues.length) selectViewerSubtitle(t);
+        else { viewerSubOn = true; viewerSubLayer.setEnabled(true); }
+      }
+      syncViewerSubUi();
+    } else {
+      state.cfg.subtitleEnabled = on;
+    }
+  });
+  bindToggle('Auto', (on) => {
+    state.cfg.subtitleAutoSelect = on;
+    if (on && !viewerSubTrack) {
+      const t = pickBestSubtitle(viewerSubList)?.path;
+      if (t) {
+        viewerSubPrefs.delete(viewerItemPath());
+        selectViewerSubtitle(t);
+        fillSubTrackSelect();
+      }
+    }
+  });
+  bindToggle('Card', (on) => { state.cfg.subtitleCardEnabled = on; });
+
+  bindSelect('Font', 'subtitleFontFamily');
+  bindSelect('FontStyle', 'subtitleFontStyle');
+  bindSelect('Weight', 'subtitleFontWeight', true);
+  bindSelect('Align', 'subtitleAlign');
+  bindSelect('Encoding', 'subtitleEncoding');
+  el('Encoding')?.addEventListener('change', () => {
+    if (viewerSubTrack) selectViewerSubtitle(viewerSubTrack);
+  });
+  el('Preset')?.addEventListener('change', () => {
+    const chosen = el('Preset').value;
+    const preset = SUB_PRESETS[chosen];
+    if (!preset) return;
+    Object.assign(state.cfg, preset);
+    setSubtitleConfig(state.cfg);
+    saveCfg();
+    syncSubtitleControls('sp');
+    syncSubtitleControls('setSub');
+    // sync 会回落到“自定义”，这里恢复用户刚选的预设
+    const mine = $(p + 'Preset');
+    if (mine && SUB_PRESETS[chosen]) mine.value = chosen;
+  });
+
+  bindColor('Color', 'subtitleColor');
+  bindColor('StrokeColor', 'subtitleStrokeColor');
+  bindColor('BgColor', 'subtitleBgColor');
+  bindRange('Size', 'subtitleFontSize', (v) => `${Math.round(v)}px`);
+  bindRange('Opacity', 'subtitleOpacity', (v) => `${Math.round(v)}%`, (v) => v / 100);
+  bindRange('Stroke', 'subtitleStrokeWidth', (v) => `${v}px`);
+  bindRange('BgOpacity', 'subtitleBgOpacity', (v) => `${Math.round(v)}%`, (v) => v / 100);
+  bindRange('Radius', 'subtitleBgRadius', (v) => `${Math.round(v)}px`);
+  bindRange('Pad', 'subtitleBgPadding', (v) => `${Math.round(v)}px`);
+  bindRange('Shadow', 'subtitleShadow', (v) => `${Math.round(v)}px`);
+  bindRange('Bottom', 'subtitleBottom', (v) => `${Math.round(v)}%`);
+  bindRange('MaxWidth', 'subtitleMaxWidth', (v) => `${Math.round(v)}%`);
+  bindRange('LineHeight', 'subtitleLineHeight', (v) => Number(v).toFixed(2));
+  bindRange('LetterSpacing', 'subtitleLetterSpacing', (v) => `${v}px`);
+  bindRange('CardScale', 'subtitleCardFontScale', (v) => `${Math.round(v)}%`);
+
+  if (panel) {
+    const trackSel = el('Track');
+    trackSel?.addEventListener('change', () => {
+      const v = trackSel.value;
+      viewerSubPrefs.set(viewerItemPath(), v);
+      selectViewerSubtitle(v);
+    });
+    const stepDelay = (d) => {
+      const v = Math.round(((Number(state.cfg.subtitleDelay) || 0) + d) * 10) / 10;
+      state.cfg.subtitleDelay = Math.max(-30, Math.min(30, v));
+      const lab = el('DelayVal');
+      if (lab) lab.textContent = state.cfg.subtitleDelay.toFixed(1) + 's';
+      commit();
+    };
+    el('DelayMinus')?.addEventListener('click', () => stepDelay(-0.5));
+    el('DelayPlus')?.addEventListener('click', () => stepDelay(0.5));
+    el('DelayReset')?.addEventListener('click', () => {
+      state.cfg.subtitleDelay = 0;
+      const lab = el('DelayVal');
+      if (lab) lab.textContent = '0.0s';
+      commit();
+    });
+  }
+
+  el('Reset')?.addEventListener('click', () => {
+    Object.assign(state.cfg, SUB_DEFAULTS);
+    setSubtitleConfig(state.cfg);
+    saveCfg();
+    syncSubtitleControls('sp');
+    syncSubtitleControls('setSub');
+    if (viewerSubTrack) selectViewerSubtitle(viewerSubTrack);
+  });
+}
+
+/** cfg → 控件值同步（面板与设置页共用） */
+function syncSubtitleControls(p) {
+  const c = state.cfg;
+  if (!c) return;
+  const el = (s) => $(p + s);
+  if (!el('Reset')) return;
+  const setVal = (key, v) => { const n = el(key); if (n) n.value = String(v); };
+  const setTxt = (key, v) => { const n = el(key); if (n) n.textContent = v; };
+  const setOn = (key, v) => { const n = el(key); if (n) n.classList.toggle('on', !!v); };
+  const setSelect = (key, v) => {
+    const n = el(key);
+    if (!n) return;
+    n.value = String(v);
+    if (n.value !== String(v) && v) {
+      const o = document.createElement('option');
+      o.value = String(v);
+      o.textContent = String(v).split(',')[0];
+      n.appendChild(o);
+      n.value = String(v);
+    }
+  };
+
+  if (p === 'sp') {
+    setOn('Enabled', viewerSubOn);
+    const tr = el('Track');
+    if (tr) tr.value = viewerSubTrack;
+    setTxt('DelayVal', (Number(c.subtitleDelay) || 0).toFixed(1) + 's');
+  } else {
+    setOn('Enabled', c.subtitleEnabled !== false);
+  }
+  setOn('Auto', c.subtitleAutoSelect !== false);
+  setOn('Card', c.subtitleCardEnabled !== false);
+  setVal('Preset', 'custom');
+  setSelect('Font', c.subtitleFontFamily || SUB_DEFAULTS.subtitleFontFamily);
+  setSelect('FontStyle', c.subtitleFontStyle || 'normal');
+  setVal('Size', Math.round(c.subtitleFontSize ?? 32));
+  setTxt('SizeVal', `${Math.round(c.subtitleFontSize ?? 32)}px`);
+  setSelect('Weight', c.subtitleFontWeight ?? 600);
+  setVal('Color', c.subtitleColor || '#ffffff');
+  setVal('Opacity', Math.round((c.subtitleOpacity ?? 1) * 100));
+  setTxt('OpacityVal', `${Math.round((c.subtitleOpacity ?? 1) * 100)}%`);
+  setVal('Stroke', c.subtitleStrokeWidth ?? 0);
+  setTxt('StrokeVal', `${Number(c.subtitleStrokeWidth ?? 0)}px`);
+  setVal('StrokeColor', c.subtitleStrokeColor || '#000000');
+  setVal('BgColor', c.subtitleBgColor || '#000000');
+  setVal('BgOpacity', Math.round((c.subtitleBgOpacity ?? 0.45) * 100));
+  setTxt('BgOpacityVal', `${Math.round((c.subtitleBgOpacity ?? 0.45) * 100)}%`);
+  setVal('Radius', Math.round(c.subtitleBgRadius ?? 8));
+  setTxt('RadiusVal', `${Math.round(c.subtitleBgRadius ?? 8)}px`);
+  setVal('Pad', Math.round(c.subtitleBgPadding ?? 3));
+  setTxt('PadVal', `${Math.round(c.subtitleBgPadding ?? 3)}px`);
+  setVal('Shadow', Math.round(c.subtitleShadow ?? 3));
+  setTxt('ShadowVal', `${Math.round(c.subtitleShadow ?? 3)}px`);
+  setVal('Bottom', Math.round(c.subtitleBottom ?? 8));
+  setTxt('BottomVal', `${Math.round(c.subtitleBottom ?? 8)}%`);
+  setVal('MaxWidth', Math.round(c.subtitleMaxWidth ?? 88));
+  setTxt('MaxWidthVal', `${Math.round(c.subtitleMaxWidth ?? 88)}%`);
+  setSelect('Align', c.subtitleAlign || 'center');
+  setVal('LineHeight', Number(c.subtitleLineHeight ?? 1.3).toFixed(2));
+  setTxt('LineHeightVal', Number(c.subtitleLineHeight ?? 1.3).toFixed(2));
+  setVal('LetterSpacing', Number(c.subtitleLetterSpacing ?? 0));
+  setTxt('LetterSpacingVal', `${Number(c.subtitleLetterSpacing ?? 0)}px`);
+  setSelect('Encoding', c.subtitleEncoding || 'auto');
+  setVal('CardScale', Math.round(c.subtitleCardFontScale ?? 100));
+  setTxt('CardScaleVal', `${Math.round(c.subtitleCardFontScale ?? 100)}%`);
+}
+
+/** 填充预览器面板的字幕轨道下拉 */
+function fillSubTrackSelect() {
+  const sel = $('spTrack');
+  if (!sel) return;
+  const opts = ['<option value="">关闭字幕</option>'];
+  for (const s of viewerSubList) {
+    opts.push(`<option value="${escapeAttr(s.path)}">${escapeHtml(s.name)}${s.matched ? ' · 匹配' : ''}</option>`);
+  }
+  if (viewerSubTrack && !viewerSubList.some((s) => s.path === viewerSubTrack)) {
+    const name = viewerSubTrack.split(/[\\/]/).pop() || viewerSubTrack;
+    opts.push(`<option value="${escapeAttr(viewerSubTrack)}">${escapeHtml(name)}</option>`);
+  }
+  sel.innerHTML = opts.join('');
+  sel.value = viewerSubTrack;
+  const cnt = $('subTrackCount');
+  if (cnt) cnt.textContent = viewerSubList.length ? `已识别 ${viewerSubList.length} 个字幕` : '未找到字幕';
+}
+
+function syncViewerSubUi() {
+  const master = state.cfg?.subtitleEnabled !== false;
+  $('videoSubtitle')?.classList.toggle('active', !!viewerSubOn && master);
+  const en = $('spEnabled');
+  if (en) en.classList.toggle('on', !!viewerSubOn && master);
+  const tr = $('spTrack');
+  if (tr) tr.value = viewerSubTrack;
+}
+
+/** 选择并加载预览器字幕轨道（'' = 关闭） */
+async function selectViewerSubtitle(track) {
+  viewerSubTrack = track || '';
+  viewerSubOn = !!viewerSubTrack;
+  if (!viewerSubOn) {
+    viewerSubLayer.setCues([]);
+    viewerSubLayer.setEnabled(false);
+    syncViewerSubUi();
+    return;
+  }
+  try {
+    const cues = await loadSubtitleCues(viewerSubTrack, state.cfg?.subtitleEncoding);
+    if (viewerSubTrack !== track) return;
+    viewerSubLayer.setCues(cues);
+    viewerSubLayer.setEnabled(true);
+  } catch (e) {
+    console.warn('[subtitle] 预览器字幕解析失败:', e);
+    viewerSubOn = false;
+    viewerSubLayer.setCues([]);
+    viewerSubLayer.setEnabled(false);
+    showTopToast('字幕加载失败', 1600);
+  }
+  syncViewerSubUi();
+}
+
+/** 打开视频时自动识别同目录字幕 */
+async function loadViewerSubtitle(path) {
+  if (!path) return;
+  const list = await detectSubtitles(path);
+  if (viewerItemPath() !== path) return;
+  viewerSubList = list;
+  let track = viewerSubPrefs.get(path);
+  if (track === undefined) {
+    track = (state.cfg?.subtitleEnabled !== false && state.cfg?.subtitleAutoSelect !== false)
+      ? (pickBestSubtitle(list)?.path || '')
+      : '';
+  }
+  if (track && !list.some((s) => s.path === track)) track = '';
+  await selectViewerSubtitle(track);
+  fillSubTrackSelect();
+  syncSubtitleControls('sp');
+}
+
+function toggleSubtitlePanel(force) {
+  const panel = $('subtitlePanel');
+  if (!panel) return;
+  const show = force === undefined ? panel.classList.contains('hidden') : !!force;
+  panel.classList.toggle('hidden', !show);
+  if (show) {
+    fillSubTrackSelect();
+    syncSubtitleControls('sp');
+    syncViewerSubUi();
+    showVideoBar();
+  }
+}
+
+// 控件初始化（设置页 + 预览器面板）
+$('setSubControls').innerHTML = subtitleControlsHtml('setSub', false);
+$('spControls').innerHTML = subtitleControlsHtml('sp', true);
+bindSubtitleControls('setSub', false);
+bindSubtitleControls('sp', true);
+$('videoSubtitle').addEventListener('click', () => toggleSubtitlePanel());
+$('subtitlePanelClose').addEventListener('click', () => toggleSubtitlePanel(false));
+
+
 // L62：控制条按钮开关顶部文件名显示（默认不显示）；L153：状态记忆
 let viewerShowTitle = localStorage.getItem('viewerShowTitle') === '1';
 $('videoTitleToggle').classList.toggle('active', viewerShowTitle);
@@ -4352,14 +6577,7 @@ function renderFavorites() {
   const favs = state.cfg?.favorites ?? [];
   // L69：侧栏收藏用实心黄色文件夹图标
   const FOLDER_ICO = `<svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24"><path fill="#facc15" stroke="#eab308" stroke-width="0.6" d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`;
-  const list = $('favList');
-  if (list) {
-    list.classList.toggle('cols-2', favColsMode === '2');
-    list.classList.toggle('collapsed', favCollapsed);
-  }
-  const arrow = $('favArrow');
-  if (arrow) arrow.textContent = favCollapsed ? '▸' : '▾';
-  $('favList').innerHTML = favs.length
+  const html = favs.length
     ? favs.map((p) => {
         const name = p.split(/[\\/]/).filter(Boolean).pop() || p;
         return `<div class="tree-node group" data-fav="${escapeAttr(p)}">
@@ -4370,19 +6588,36 @@ function renderFavorites() {
         </div>`;
       }).join('')
     : `<div class="px-2 py-1 text-xs opacity-40">（暂无收藏，点击上方「♥ 收藏」）</div>`;
+  // 左侧栏与悬浮面板同步渲染
+  for (const id of ['favList', 'hoverFavList']) {
+    const list = $(id);
+    if (!list) continue;
+    list.classList.toggle('cols-2', favColsMode === '2');
+    list.classList.toggle('collapsed', favCollapsed);
+    list.innerHTML = html;
+  }
+  for (const id of ['favArrow', 'hoverFavArrow']) {
+    const arrow = $(id);
+    if (arrow) arrow.textContent = favCollapsed ? '▸' : '▾';
+  }
 }
 
-$('favColsBtn')?.addEventListener('click', () => {
+/** 收藏夹单列/双列切换 */
+function toggleFavCols() {
   favColsMode = favColsMode === '1' ? '2' : '1';
   localStorage.setItem('favColsMode', favColsMode);
   renderFavorites();
-});
-// L337：点击「收藏文件夹」标题收起/展开
-$('favToggle')?.addEventListener('click', () => {
+}
+/** 收藏夹收起/展开 */
+function toggleFavCollapsed() {
   favCollapsed = !favCollapsed;
   localStorage.setItem('favCollapsed', favCollapsed ? '1' : '0');
   renderFavorites();
-});
+}
+
+$('favColsBtn')?.addEventListener('click', toggleFavCols);
+// L337：点击「收藏文件夹」标题收起/展开
+$('favToggle')?.addEventListener('click', toggleFavCollapsed);
 
 // ═══════════════ L71-74/L88：集锦箱（收藏的文件） ═══════════════
 // L88：5 个独立集锦箱列表，编号 1-5 按钮切换；每个列表存本地文件 box{idx}.json
@@ -4458,26 +6693,32 @@ async function moveToBox(paths, targetIdx) {
 }
 
 function renderCollection() {
-  const list = $('collectionList');
-  if (!list) return;
   const paths = collectionPaths;
-  list.classList.toggle('collapsed', collectionCollapsed);
-  list.classList.toggle('icon-mode', collectionView === 'icons');
-  const arrow = $('collectionArrow');
-  if (arrow) arrow.textContent = collectionCollapsed ? '▸' : '▾';
-  // L88：编号按钮选中态
-  const tabs = $('collectionTabs');
-  if (tabs) [...tabs.children].forEach((b, i) => b.classList.toggle('on', i + 1 === collectionIdx));
-  if (!paths.length) {
-    list.innerHTML = '<div class="px-2 py-1 text-xs opacity-40">（右键媒体「加入集锦箱」）</div>';
-    return;
+  const html = paths.length
+    ? paths.map((p) => {
+        const name = p.split(/[\\/]/).filter(Boolean).pop() || p;
+        return `<div class="collection-item" data-col="${escapeAttr(p)}" title="${escapeAttr(p)}">
+          ${kindIcon(kindOf(p))}<span class="ci-name">${escapeHtml(name)}</span>
+        </div>`;
+      }).join('')
+    : '<div class="px-2 py-1 text-xs opacity-40">（右键媒体「加入集锦箱」）</div>';
+  // 左侧栏与悬浮面板同步渲染
+  for (const id of ['collectionList', 'hoverColList']) {
+    const list = $(id);
+    if (!list) continue;
+    list.classList.toggle('collapsed', collectionCollapsed);
+    list.classList.toggle('icon-mode', collectionView === 'icons');
+    list.innerHTML = html;
   }
-  list.innerHTML = paths.map((p) => {
-    const name = p.split(/[\\/]/).filter(Boolean).pop() || p;
-    return `<div class="collection-item" data-col="${escapeAttr(p)}" title="${escapeAttr(p)}">
-      ${kindIcon(kindOf(p))}<span class="ci-name">${escapeHtml(name)}</span>
-    </div>`;
-  }).join('');
+  for (const id of ['collectionArrow', 'hoverColArrow']) {
+    const arrow = $(id);
+    if (arrow) arrow.textContent = collectionCollapsed ? '▸' : '▾';
+  }
+  // L88：编号按钮选中态
+  for (const id of ['collectionTabs', 'hoverColTabs']) {
+    const tabs = $(id);
+    if (tabs) [...tabs.children].forEach((b, i) => b.classList.toggle('on', i + 1 === collectionIdx));
+  }
 }
 
 /** 集锦箱模式下刷新文件区（不移出模式）：按当前编号列表重新取元数据 */
@@ -4517,39 +6758,99 @@ async function enterCollectionMode() {
 
 /** L318-3：集锦箱进入按钮的点亮/线框态同步 */
 function syncCollectionModeBtn() {
-  $('collectionModeBtn')?.classList.toggle('on', state.collectionMode);
+  for (const id of ['collectionModeBtn', 'hoverColModeBtn']) {
+    $(id)?.classList.toggle('on', state.collectionMode);
+  }
 }
 
-$('collectionToggle')?.addEventListener('click', () => {
+/** 集锦箱收起/展开 */
+function toggleCollectionCollapsed() {
   collectionCollapsed = !collectionCollapsed;
   localStorage.setItem('collectionCollapsed', collectionCollapsed ? '1' : '0');
   renderCollection();
-});
-$('collectionViewBtn')?.addEventListener('click', () => {
+}
+/** 集锦箱列表/图标视图切换 */
+function toggleCollectionView() {
   collectionView = collectionView === 'list' ? 'icons' : 'list';
   localStorage.setItem('collectionView', collectionView);
   renderCollection();
-});
-$('collectionModeBtn')?.addEventListener('click', () => {
+}
+/** 进入 / 退出集锦箱模式 */
+function toggleCollectionMode() {
   if (state.collectionMode && state.currentDir) openDirectory(state.currentDir); // 再点退出
   else enterCollectionMode();
-});
+}
+
+$('collectionToggle')?.addEventListener('click', toggleCollectionCollapsed);
+$('collectionViewBtn')?.addEventListener('click', toggleCollectionView);
+$('collectionModeBtn')?.addEventListener('click', toggleCollectionMode);
 // L88：集锦箱编号按钮 1-5
 $('collectionTabs')?.addEventListener('click', (e) => {
   const b = e.target.closest('button[data-box]');
   if (b) setCollectionIdx(Number(b.dataset.box));
 });
 
+// ─── 悬浮面板：快捷访问（系统常用目录：桌面 / 下载 / 文档 / 图片 / 音乐 / 视频） ───
+const quickIco = (d) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
+const QUICK_DIRS = [
+  ['桌面', desktopDir, quickIco('<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>')],
+  ['下载', downloadDir, quickIco('<path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/>')],
+  ['文档', documentDir, quickIco('<path d="M6 2h8l4 4v16H6z"/><path d="M14 2v4h4"/>')],
+  ['图片', pictureDir, quickIco('<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/>')],
+  ['音乐', audioDir, quickIco('<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>')],
+  ['视频', videoDir, quickIco('<rect x="2" y="5" width="14" height="14" rx="2"/><path d="m16 10 6-3v10l-6-3z"/>')],
+];
+let quickDirsCache = null;
+async function ensureQuickDirs() {
+  if (quickDirsCache) return quickDirsCache;
+  const list = await Promise.all(QUICK_DIRS.map(async ([name, fn, icon]) => {
+    try {
+      const p = await fn();
+      return p ? { name, path: String(p), icon } : null;
+    } catch { return null; }
+  }));
+  quickDirsCache = list.filter(Boolean);
+  return quickDirsCache;
+}
+async function renderQuickAccess() {
+  const box = $('hoverQuickList');
+  if (!box) return;
+  const dirs = await ensureQuickDirs();
+  box.innerHTML = dirs.map((d) => `
+    <button class="quick-item" data-path="${escapeAttr(d.path)}" title="${escapeAttr(d.path)}">
+      <span class="quick-ico">${d.icon}</span><span class="truncate">${d.name}</span>
+    </button>`).join('');
+}
+renderQuickAccess();
+
+/** 目录树容器：左侧栏一棵、悬浮面板一棵（共用展开状态与渲染逻辑） */
+let hoverTreeRendered = false;   // 悬浮面板首次滑出时才建树，避免启动时多读一次磁盘
+let hoverTreeHideTimer = null;
+function treeRoots() {
+  return [$('folderTree'), $('hoverTree')].filter(Boolean);
+}
+
 /** 目录树：顶层 = 所有磁盘（不再单独占一个「磁盘」分区），逐级懒加载子目录 */
-async function renderTree() {
-  const tree = $('folderTree');
-  tree.innerHTML = '';
+async function renderTreeInto(container) {
+  if (!container) return;
+  container.innerHTML = '';
   let drives = [];
   try { drives = await invoke('list_drives'); } catch { /* 忽略 */ }
   for (const d of drives) {
     const node = makeTreeNode(d.name, d.path, 0, 0, true);
-    tree.appendChild(node);
+    container.appendChild(node);
     if (state.treeState.has(d.path)) await expandTreeNode(node, 1);
+  }
+  syncDrivePathHighlight();
+  syncPenetrateButtons();
+}
+
+/** 渲染左侧栏目录树（启动与设置变更时使用）；悬浮面板已建树时同步重绘 */
+async function renderTree() {
+  await renderTreeInto($('folderTree'));
+  if (hoverTreeRendered) {
+    await renderTreeInto($('hoverTree'));
+    if (state.currentDir) revealInTree(state.currentDir, $('hoverTree')).catch(() => {});
   }
 }
 
@@ -4558,7 +6859,7 @@ async function renderTree() {
  *  子文件夹数量不在此处显示 —— L68：仅展开的节点才显示，由 loadChildren 回填 */
 function makeTreeNode(name, path, depth, count = 0, isDrive = false) {
   const el = document.createElement('div');
-  el.className = 'tree-node' + (path === state.currentDir ? ' active' : '');
+  el.className = 'tree-node' + (isDrive ? ' tree-drive' : '') + (path === state.currentDir ? ' active' : '');
   el.dataset.path = path;
   el.draggable = true; // 支持拖到收藏区
   const driveIco = isDrive
@@ -4594,9 +6895,11 @@ function makeTreeNode(name, path, depth, count = 0, isDrive = false) {
 /** L53/L68：展开的节点名称后括号追加子文件夹数量（仅展开时） */
 function setTreeNodeCount(path, n) {
   if (state.cfg?.treeFolderCount === false) return;
-  const node = document.querySelector(`#folderTree .tree-node[data-path="${cssEscape(path)}"]`);
-  const span = node?.querySelector('.tree-count');
-  if (span) span.textContent = n > 0 ? `(${n})` : '';
+  treeRoots().forEach((root) => {
+    const node = root.querySelector(`.tree-node[data-path="${cssEscape(path)}"]`);
+    const span = node?.querySelector('.tree-count');
+    if (span) span.textContent = n > 0 ? `(${n})` : '';
+  });
 }
 
 /** 节点对应的子层容器（结构约定：紧跟其后的兄弟节点） */
@@ -4633,29 +6936,76 @@ function collapseTreeNode(node) {
 }
 
 function treeSetActive(node) {
-  document.querySelectorAll('#folderTree .tree-node.active').forEach((n) => n.classList.remove('active'));
+  const path = node.dataset.path;
+  // 左侧栏与悬浮面板两棵树同步选中态
+  treeRoots().forEach((root) => {
+    root.querySelectorAll('.tree-node.active').forEach((n) => n.classList.remove('active'));
+    root.querySelectorAll(`.tree-node[data-path="${cssEscape(path)}"]`)
+      .forEach((n) => n.classList.add('active'));
+  });
   node.classList.add('active');
+  syncDrivePathHighlight();
   // L229/L230：标题行磁盘提示 + 穿透按钮点亮态随选中节点刷新
-  updateTreeDriveHint(node.dataset.path);
+  updateTreeDriveHint(path);
   syncPenetrateButtons();
+}
+
+/** 当前目录所在的磁盘根节点：进入其任意子选项时，磁盘节点同样上强调色 */
+function syncDrivePathHighlight() {
+  const cur = state.currentDir || '';
+  const m = /^([A-Za-z]):/.exec(cur);
+  const curLetter = m ? m[1].toUpperCase() : '';
+  const isDriveRoot = !cur || cur.length <= 3; // "D:\" / "D:"
+  treeRoots().forEach((root) => {
+    root.querySelectorAll('.tree-node.tree-drive').forEach((n) => {
+      const nm = /^([A-Za-z]):/.exec(n.dataset.path || '');
+      const nodeLetter = nm ? nm[1].toUpperCase() : '';
+      n.classList.toggle('on-path', !!curLetter && nodeLetter === curLetter && !isDriveRoot);
+    });
+  });
+}
+
+/** 把树节点滚动到视口内的舒适位置（约上 1/3 处），而不是贴着上下边缘；
+ *  已在舒适区内的不动，避免同目录附近的普通导航频繁跳动 */
+function scrollTreeToNode(node, tree = $('folderTree')) {
+  if (!tree || !node) return;
+  const viewH = tree.clientHeight;
+  if (!viewH) return;
+  const treeTop = tree.getBoundingClientRect().top;
+  // 节点在滚动内容坐标系中的顶部位置
+  const contentTop = node.getBoundingClientRect().top - treeTop + tree.scrollTop;
+  const nodeH = node.offsetHeight;
+  const inViewTop = contentTop - tree.scrollTop;
+  const lo = viewH * 0.22, hi = viewH * 0.62; // 舒适带
+  if (inViewTop >= lo && inViewTop + nodeH <= hi) return;
+  const maxTop = Math.max(0, tree.scrollHeight - viewH);
+  const target = Math.max(0, Math.min(maxTop, contentTop - viewH * 0.32));
+  tree.scrollTo({ top: target, behavior: 'smooth' });
 }
 
 // ─── L229/L253：目录树标题行显示选中目录所属磁盘「卷标 + 盘符」 ───
 function updateTreeDriveHint(dir) {
-  const el = $('treeDriveHint');
-  if (!el) return;
-  if (!dir || !/^[A-Za-z]:/.test(dir)) { el.innerHTML = ''; return; }
-  const letter = dir.slice(0, 1).toUpperCase();
-  const label = driveLabels[letter] || '';
-  el.innerHTML = (label ? `<span class="tdh-label">${escapeHtml(label)}</span>` : '')
-    + `<span class="tdh-letter">${letter}:</span>`;
+  let html = '';
+  if (dir && /^[A-Za-z]:/.test(dir)) {
+    const letter = dir.slice(0, 1).toUpperCase();
+    const label = driveLabels[letter] || '';
+    html = (label ? `<span class="tdh-label">${escapeHtml(label)}</span>` : '')
+      + `<span class="tdh-letter">${letter}:</span>`;
+  }
+  // 左侧栏标题与悬浮面板标题共用同一提示
+  for (const id of ['treeDriveHint', 'hoverTreeHint']) {
+    const el = $(id);
+    if (el) el.innerHTML = html;
+  }
 }
 
 // ─── L230：穿透按钮点亮态 ───
 function syncPenetrateButtons() {
-  document.querySelectorAll('#folderTree .tree-penetrate').forEach((b) => {
-    const nodePath = b.closest('.tree-node')?.dataset.path;
-    b.classList.toggle('on', !!state.penetrate && nodePath === state.penetrate);
+  treeRoots().forEach((root) => {
+    root.querySelectorAll('.tree-penetrate').forEach((b) => {
+      const nodePath = b.closest('.tree-node')?.dataset.path;
+      b.classList.toggle('on', !!state.penetrate && nodePath === state.penetrate);
+    });
   });
 }
 
@@ -4669,14 +7019,15 @@ function togglePenetrate(path) {
 }
 
 /** 目录树按文件区当前位置自动定位：逐级展开、选中并滚动到可见 */
-async function revealInTree(dir) {
+async function revealInTree(dir, root = $('folderTree')) {
   if (!dir) return;
-  const tree = $('folderTree');
+  const tree = root;
+  if (!tree) return;
   const drive = dir.slice(0, 3); // 形如 "D:\"
   let node = tree.querySelector(`.tree-node[data-path="${cssEscape(drive)}"]`);
   if (!node) {
     state.treeState.add(drive);
-    await renderTree();
+    await renderTreeInto(tree);
     node = tree.querySelector(`.tree-node[data-path="${cssEscape(drive)}"]`);
     if (!node) return;
   }
@@ -4692,19 +7043,19 @@ async function revealInTree(dir) {
     depth++;
   }
   treeSetActive(node);
-  node.scrollIntoView({ block: 'nearest' });
+  scrollTreeToNode(node, tree);
   // L42：选中目录自动展开其下级目录树（一层；已展开则保留不重复加载）
-  // L333：用户刚主动收起的目录不自动再展开
-  const justCollapsed = treeCollapsedByUser === dir;
-  treeCollapsedByUser = null;
+  // L333：用户刚主动收起的目录不自动再展开（时间窗内对两棵树同时生效）
+  const collapsed = treeCollapsedByUser;
+  const justCollapsed = !!collapsed && collapsed.path === dir && Date.now() - collapsed.at < 3000;
   if (!kidsOf(node) && !justCollapsed) {
     await expandTreeNode(node, depth);
   }
 }
 
-// ─── 收藏区：接收拖入的目录 ───
-(() => {
-  const fav = $('favList');
+// ─── 收藏区：接收拖入的目录（左侧栏与悬浮面板） ───
+function bindFavDropZone(fav) {
+  if (!fav) return;
   fav.addEventListener('dragover', (e) => {
     if (e.dataTransfer.types.includes('application/x-folder')) {
       e.preventDefault();
@@ -4719,7 +7070,9 @@ async function revealInTree(dir) {
     const dir = e.dataTransfer.getData('application/x-folder') || e.dataTransfer.getData('text/plain');
     if (dir && addFavorite(dir)) setStatus(`已收藏：${dir}`);
   });
-})();
+}
+bindFavDropZone($('favList'));
+bindFavDropZone($('hoverFavList'));
 
 /** L336：目录树文件夹过滤——默认隐藏系统文件夹；隐藏文件夹需手动开启显示 */
 function treeVisibleSubs(subs) {
@@ -4749,20 +7102,24 @@ async function loadChildren(path, container, depth) {
 
 
 // 侧边栏事件委托：收藏 / 目录树（磁盘已并入树根）
-/** L333：用户刚在树中主动收起的目录路径（阻止 revealInTree 立刻再展开） */
-let treeCollapsedByUser = null;
-$('sidebar').addEventListener('click', async (e) => {
+/** L333：用户刚在树中主动收起的目录（阻止 revealInTree 立刻再展开）
+ *  记录时间而非一次性标志：同一个 openDirectory 会对左侧栏与悬浮树各 reveal 一次，
+ *  一次性标志会被先跑的那棵树消费掉，导致另一棵树又把目录展开（表现为「单击无法折叠」） */
+let treeCollapsedByUser = null; // { path, at }
+
+/** 收藏夹 / 集锦箱点击（左侧栏与悬浮面板共用），命中返回 true */
+async function handleFavCollectionClick(e) {
   // 移除收藏
   const del = e.target.closest('[data-favdel]');
   if (del) {
     state.cfg.favorites = (state.cfg.favorites ?? []).filter((p) => p !== del.dataset.favdel);
     renderFavorites();
     saveCfg();
-    return;
+    return true;
   }
   // 收藏夹切换
   const fav = e.target.closest('[data-fav]');
-  if (fav) { openDirectory(fav.dataset.fav); return; }
+  if (fav) { openDirectory(fav.dataset.fav); return true; }
   // 集锦箱：点击定位到文件所在目录并选中（L73）
   const col = e.target.closest('[data-col]');
   if (col) {
@@ -4775,11 +7132,21 @@ $('sidebar').addEventListener('click', async (e) => {
     } else {
       openDirectory(dir);
     }
-    return;
+    return true;
   }
+  return false;
+}
+
+$('sidebar').addEventListener('click', async (e) => {
+  if (await handleFavCollectionClick(e)) return;
   // 目录树
   const node = e.target.closest('#folderTree .tree-node[data-path]');
   if (!node) return;
+  await activateTreeNode(node, e);
+});
+
+/** 目录树节点点击：展开/收起 + 打开目录（左侧栏与悬浮面板共用） */
+async function activateTreeNode(node, e) {
   const path = node.dataset.path;
   // L230：穿透按钮（不触发展开/打开目录）
   if (e.target.closest('[data-penetrate]')) {
@@ -4792,7 +7159,7 @@ $('sidebar').addEventListener('click', async (e) => {
   if (isExpanded) {
     // 标记为用户主动收起：openDirectory→revealInTree 的自动展开（L42）跳过该节点，
     // 否则收起后立刻被重新展开，表现为"只会展开"
-    treeCollapsedByUser = path;
+    treeCollapsedByUser = { path, at: Date.now() };
     collapseTreeNode(node);
   } else {
     treeCollapsedByUser = null;
@@ -4801,7 +7168,7 @@ $('sidebar').addEventListener('click', async (e) => {
   }
   treeSetActive(node);
   openDirectory(path);
-});
+}
 
 // L318-1：点击「目录树」标题直接收起整个目录树
 $('treeTitle')?.addEventListener('click', () => {
@@ -4821,17 +7188,16 @@ invoke('list_drives').then((ds) => {
 function renderBreadcrumb() {
   // 编辑中不被重渲染打断（L148：失焦不取消，回车才跳转）
   if (addrEditing) return;
-  // L194：地址栏首页段改为图标按钮（可点击跳转回首页）
-  const HOME_ICO = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M9 21v-6h6v6"/></svg>';
-  const homeBtn = `<button data-home="1" title="首页" class="crumb-home">${HOME_ICO}</button>`;
+  $('breadcrumb').classList.remove('addr-editing');
+  // 首页入口只保留工具栏的首页按钮，地址栏首段直接是磁盘/路径，避免重复
   if (!state.currentDir) {
-    $('breadcrumb').innerHTML = homeBtn +
+    $('breadcrumb').innerHTML =
       '<span class="opacity-30 text-[11px] pl-1">点击空白处输入地址，回车跳转</span>';
     return;
   }
   const parts = state.currentDir.split(/[\\/]/).filter(Boolean);
   let acc = '';
-  $('breadcrumb').innerHTML = homeBtn + '<span class="opacity-30">›</span>' + parts
+  $('breadcrumb').innerHTML = parts
     .map((p, i) => {
       acc = acc ? `${acc}\\${p}` : `${p}\\`;
       // L148：首段盘符显示卷标（如"本地磁盘 (C:)"）
@@ -4846,8 +7212,6 @@ function renderBreadcrumb() {
 }
 
 $('breadcrumb').addEventListener('click', (e) => {
-  // L194：首页图标点击跳转
-  if (e.target.closest('[data-home]')) { showHomeTab(); return; }
   const b = e.target.closest('[data-crumb]');
   if (b) { openDirectory(b.dataset.crumb); return; }
   // L143：点击地址栏空白处 → 可输入地址
@@ -4873,6 +7237,7 @@ function startAddrEdit() {
   input.value = state.currentDir ?? ''; // 输入时隐藏卷标，只给原始路径
   input.placeholder = '输入地址，回车跳转';
   input.spellcheck = false;
+  bar.classList.add('addr-editing'); // 编辑时输入框撑满工具栏高度
   bar.appendChild(input);
   input.focus();
   input.select();
@@ -4905,14 +7270,14 @@ function renderTabs() {
   list.querySelector('.tab-item.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
 
-$('tabList').addEventListener('click', (e) => {
+onPaneEl('tabList', 'click', (e) => {
   const close = e.target.closest('[data-tabclose]');
   if (close) { closeTab(Number(close.dataset.tabclose)); return; }
   const tab = e.target.closest('[data-tab]');
   if (tab) activateTab(Number(tab.dataset.tab));
 });
 
-$('btnNewTab').addEventListener('click', newTab);
+onPaneEl('btnNewTab', 'click', newTab);
 
 /** L79：新建标签页 —— 直接创建空白首页（欢迎空态），不再弹目录选择框 */
 function newTab() {
@@ -4922,7 +7287,9 @@ function newTab() {
 }
 
 /** 空白首页：清空当前目录并显示欢迎空态 */
-function showHomeTab() {
+function showHomeTab(opts = {}) {
+  // 后退历史：从目录进入首页也可后退回去
+  if (!opts.fromBack && historyArmed && state.currentDir) pushBackEntry(state.currentDir);
   state.collectionMode = false;
   syncCollectionModeBtn();
   state.currentDir = '';
@@ -4971,7 +7338,8 @@ async function closeTab(i) {
 //   空白或卡片上按下拖动=框选（Ctrl 保持已选）   Ctrl+A=全选   Esc=清空
 // L150：空白双击检测用「点击对」计时（DOM 重渲染会吞掉原生 dblclick，导致总是失效）
 let lastBlankClickT = 0;
-content.addEventListener('click', (e) => {
+// 监听 scroller 而非 content：内容未铺满时，卡片下方/右侧空白属于 scroller，同样算文件区空白
+onPaneEl('scroller', 'click', (e) => {
   if (marqueeJustDragged) { marqueeJustDragged = false; return; } // 框选结束那一次 click 忽略
   const card = e.target.closest('[data-idx]');
   if (!card) {
@@ -4989,7 +7357,7 @@ content.addEventListener('click', (e) => {
   else select(idx, 'set');
 });
 
-content.addEventListener('dblclick', (e) => {
+onPaneEl('scroller', 'dblclick', (e) => {
   const card = e.target.closest('[data-idx]');
   if (!card) return; // 空白双击由 click 双击对检测处理（L150，避免重渲染吞掉 dblclick）
   const idx = Number(card.dataset.idx);
@@ -5061,7 +7429,7 @@ let marqueeAdditive = false;
 let marqueeMoved = false;
 let marqueeJustDragged = false;
 
-scroller.addEventListener('mousedown', (e) => {
+onPaneEl('scroller', 'mousedown', (e) => {
   if (e.button !== 0 || !state.filtered.length) return;
   // L318-2：点击文件区时让搜索框失焦（框选的 preventDefault 会阻止默认失焦）
   if (document.activeElement === $('searchInput')) $('searchInput').blur();
@@ -5136,7 +7504,7 @@ function endMarquee() {
 // 改为：pointerdown 落在卡片本体（排除按钮/滑块/下拉/播放控制条等控件）后，
 // 移动超过阈值才调用 start_file_drag 发起原生拖拽。
 let cardDragArm = null; // { x, y, idx }
-content.addEventListener('pointerdown', (e) => {
+onPaneEl('content', 'pointerdown', (e) => {
   if (e.button !== 0) return;
   // L115：控件永远不触发文件拖拽
   if (e.target.closest('button, input, select, a, .card-ctrl')) return;
@@ -5183,8 +7551,11 @@ listen('tauri://drag-drop', async (e) => {
   if (!paths?.length) return;
   const sc = window.devicePixelRatio || 1;
   const el = document.elementFromPoint(e.payload.position.x / sc, e.payload.position.y / sc);
-  if (el?.closest('#collectionList')) { collectPaths(paths); return; }
-  if (el?.closest('#favList')) { favoritePaths(paths); return; }
+  if (el?.closest('#collectionList, #hoverColList')) { collectPaths(paths); return; }
+  if (el?.closest('#favList, #hoverFavList')) { favoritePaths(paths); return; }
+  // 拖入某个分栏时，先聚焦该分栏，复制目标目录跟随落点所在栏
+  const paneEl = el?.closest('[data-pane]');
+  if (paneEl && document.body.classList.contains('dual-pane')) setActivePane(Number(paneEl.dataset.pane));
   if (el?.closest('#scroller') && state.currentDir) {
     try {
       const n = await invoke('copy_files_into', { srcs: paths, destDir: state.currentDir });
@@ -5348,11 +7719,15 @@ const ICONS = {
 };
 
 /** 弹出右键菜单；items: [{label, icon, sub, danger, fn} | {label, submenu:[...]} | 'sep'] */
+// 删除 / 移除类菜单项统一走警告样式（图标警告色），无需逐个手写 danger
+const CTX_DANGER_RE = /删除|移除|移出|回收站|清空|取消收藏/;
+const ctxDanger = (it) => !!(it.danger || CTX_DANGER_RE.test(it.label || ''));
+
 function showCtxMenu(x, y, items) {
   hideSubmenu();
   ctxMenu.innerHTML = items.map((it, i) => it === 'sep'
     ? '<div class="ctx-sep"></div>'
-    : `<div class="ctx-item${it.danger ? ' danger' : ''}" data-ctx="${i}">${ICONS[it.icon] || ''}<span>${escapeHtml(it.label)}</span>${
+    : `<div class="ctx-item${ctxDanger(it) ? ' danger' : ''}" data-ctx="${i}">${ICONS[it.icon] || ''}<span>${escapeHtml(it.label)}</span>${
         it.sub ? `<span class="ctx-sub">${escapeHtml(it.sub)}</span>` : ''
       }${it.submenu ? '<span class="ctx-sub">›</span>' : ''}</div>`
   ).join('');
@@ -5383,7 +7758,7 @@ function hideSubmenu() { ctxSub.classList.add('hidden'); }
 function showSubmenu(anchor, items) {
   ctxSub.innerHTML = items.map((it, i) => it === 'sep'
     ? '<div class="ctx-sep"></div>'
-    : `<div class="ctx-item${it.danger ? ' danger' : ''}" data-subctx="${i}">${ICONS[it.icon] || ''}<span>${escapeHtml(it.label)}</span></div>`
+    : `<div class="ctx-item${ctxDanger(it) ? ' danger' : ''}" data-subctx="${i}">${ICONS[it.icon] || ''}<span>${escapeHtml(it.label)}</span></div>`
   ).join('');
   ctxSub.classList.remove('hidden');
   const a = anchor.getBoundingClientRect();
@@ -5424,7 +7799,7 @@ document.addEventListener('visibilitychange', () => {
   syncWindowSuspension();
 });
 
-scroller.addEventListener('scroll', hideCtxMenu, { passive: true });
+onPaneEl('scroller', 'scroll', hideCtxMenu, { passive: true }, false);
 
 
 /** 全局禁用 Web 默认右键菜单（输入框保留以支持粘贴等） */
@@ -5652,7 +8027,7 @@ async function refreshCurrentDir() {
 
 
 // ─── 媒体项右键（监听 scroller：磁盘根目录内容少时 content 不铺满，空白属于 scroller） ───
-scroller.addEventListener('contextmenu', (e) => {
+onPaneEl('scroller', 'contextmenu', (e) => {
   const card = e.target.closest('[data-idx]');
   e.preventDefault();
   if (!card) {
@@ -5759,6 +8134,10 @@ scroller.addEventListener('contextmenu', (e) => {
     // L63：媒体项右键末尾加「属性」
     menu.push('sep', { label: '属性', icon: 'info', fn: () => openProps(item.path, item.kind) });
   }
+  // 全盘搜索结果项：在本软件内跳到文件所在目录并选中（当前目录搜索时不显示）
+  if (state.searchMode === 'global') {
+    menu.unshift({ label: '跳转到文件目录', icon: 'folder', fn: () => revealItemDir(item) });
+  }
   showCtxMenu(e.clientX, e.clientY, menu);
 });
 
@@ -5793,8 +8172,8 @@ function imageTransformItemsFor(idx) {
 
 
 
-// ─── 侧边栏（磁盘 / 收藏 / 目录树）右键 ───
-$('sidebar').addEventListener('contextmenu', (e) => {
+// ─── 侧边栏（磁盘 / 收藏 / 目录树）右键：左侧栏与悬浮面板共用同一套菜单 ───
+function sidebarContextMenu(e) {
   e.preventDefault();
   // 集锦箱文件右键（L71：交互菜单）
   const colItem = e.target.closest('[data-col]');
@@ -5854,7 +8233,10 @@ $('sidebar').addEventListener('contextmenu', (e) => {
       { label: '在系统中打开', icon: 'open', fn: () => invoke('open_media', { path: p }).catch((err) => setStatus(String(err), true)) },
     ]);
   }
-});
+}
+$('sidebar').addEventListener('contextmenu', sidebarContextMenu);
+// 悬浮目录树面板（含收藏 / 集锦箱 / 目录树）使用同一套右键菜单
+$('hoverTreePanel')?.addEventListener('contextmenu', sidebarContextMenu);
 
 // ─── 播放器（画廊预览内）右键 ───
 $('viewer').addEventListener('contextmenu', async (e) => {
@@ -5885,6 +8267,7 @@ $('viewer').addEventListener('contextmenu', async (e) => {
     { label: '关闭预览', icon: 'eye', sub: 'Esc', fn: () => closeViewer() }, // L63：关闭预览移到上部
     'sep',
     { label: '系统默认程序打开', icon: 'open', fn: () => invoke('open_media', { path: item.path }).catch((err) => setStatus(String(err), true)) },
+    { label: '打开所在的目录', icon: 'folder', fn: () => invoke('open_media', { path: item.path.replace(/[\\/][^\\/]+$/, '') }).catch((err) => setStatus(String(err), true)) },
     { label: '复制文件路径', icon: 'copy', fn: () => copyText(item.path, '路径已复制') },
     { label: inBox ? '移出集锦箱' : '加入集锦箱', icon: 'heart', fn: () => toggleCollectViewerItem() },
     'sep',
@@ -5944,8 +8327,10 @@ $('titlebar').addEventListener('contextmenu', (e) => {
 
 // ═══════════════ 工具栏 ═══════════════
 function applyViewMode() {
+  applyListCols(); // 列宽模板（列表视图/表头共用）
   document.querySelectorAll('.viewBtn').forEach((b) =>
     b.classList.toggle('active', b.dataset.view === (state.cfg?.viewMode ?? 'grid')));
+  applyZoomRange(); // 列表/网格/画廊各自的滑块范围
   $('zoomSlider').value = activeThumbSize(); // L80：切视图后滑块同步到该视图的缩放状态
   // 「算法」按钮仅画廊视图显示
   $('btnLayout').classList.toggle('hidden', state.cfg?.viewMode !== 'gallery');
@@ -5980,15 +8365,17 @@ $('zoomSlider').addEventListener('input', (e) => {
   saveCfg();
 });
 
-// L70/L80：Ctrl+滚轮缩放——图标与画廊视图均生效（步进 20，范围见设置「缩放范围」），同步滑块
+// L70/L80：Ctrl+滚轮缩放——网格 / 列表 / 画廊均生效（列表用行高步进，其余步进 20）
 let wheelColTransitionT = null;
-scroller.addEventListener('wheel', (e) => {
+onPaneEl('scroller', 'wheel', (e) => {
   if (!(e.ctrlKey || e.metaKey)) return;
   const mode = state.cfg?.viewMode;
-  if (mode !== 'grid' && mode !== 'gallery') return;
+  if (mode !== 'grid' && mode !== 'gallery' && mode !== 'list') return;
   e.preventDefault();
+  const [zmin, zmax] = activeZoomRange();
+  const step = mode === 'list' ? 6 : 20;
   const cur = activeThumbSize();
-  const nz = Math.min(zoomMax(), Math.max(zoomMin(), cur + (e.deltaY < 0 ? 20 : -20)));
+  const nz = Math.min(zmax, Math.max(zmin, cur + (e.deltaY < 0 ? step : -step)));
   if (nz === cur) return;
   setActiveThumbSize(nz);
   $('zoomSlider').value = nz;
@@ -6021,13 +8408,379 @@ $('sortMode').addEventListener('change', (e) => {
   saveCfg();
 });
 
-let searchTimer;
-$('searchInput').addEventListener('input', () => {
-  clearTimeout(searchTimer);
-  searchTimer = setTimeout(applyFilter, 200);
+// ─── 列表表头：点击排序（同列再点切换升降序） ───
+function applyHeaderSort(field) {
+  const modes = LIST_SORT_MODES[field];
+  if (!modes) return;
+  const cur = listSortInfo();
+  const idx = cur.field === field
+    ? (cur.dir > 0 ? 1 : 0)                       // 当前升序 → 切降序；当前降序 → 切升序
+    : (LIST_SORT_DESC_FIRST.has(field) ? 1 : 0);  // 首次点击：数值列默认降序
+  state.cfg.sortMode = modes[idx];
+  const sm = $('sortMode');
+  if (sm) sm.value = state.cfg.sortMode;
+  applyFilter();
+  saveCfg();
+}
+
+onPaneEl('listHeader', 'click', (e) => {
+  if (e.target.closest('.list-col-resizer')) return; // 拖动手柄不触发排序
+  const th = e.target.closest('.list-th');
+  if (th) applyHeaderSort(th.dataset.field);
 });
 
-$('btnUp').addEventListener('click', goUp);
+// ─── 列表表头：拖动列宽（实时生效，松手持久化） ───
+let listColDrag = null;
+onPaneEl('listHeader', 'pointerdown', (e) => {
+  const h = e.target.closest('.list-col-resizer');
+  if (!h || e.button !== 0) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const th = h.closest('.list-th');
+  listColDrag = {
+    key: h.dataset.col,
+    startX: e.clientX,
+    startW: th?.getBoundingClientRect().width || listColWidth(h.dataset.col),
+  };
+  document.body.classList.add('list-col-resizing');
+  if (h.isConnected) h.setPointerCapture?.(e.pointerId);
+});
+window.addEventListener('pointermove', (e) => {
+  if (!listColDrag) return;
+  const col = LIST_COLS.find((c) => c.key === listColDrag.key);
+  const min = col?.min ?? 50;
+  // 其余列按最小宽预留，保证拖动后整行不溢出
+  const othersMin = visibleListCols()
+    .filter((c) => c.key !== listColDrag.key)
+    .reduce((s, c) => s + c.min, 0);
+  const boxW = scroller?.clientWidth || 800;
+  const max = Math.max(min, boxW - othersMin - 20);
+  const w = Math.round(Math.min(max, Math.max(min, listColDrag.startW + e.clientX - listColDrag.startX)));
+  state.cfg.listCols = { ...(state.cfg.listCols || {}), [listColDrag.key]: w };
+  applyListCols();
+});
+function endListColDrag() {
+  if (!listColDrag) return;
+  listColDrag = null;
+  document.body.classList.remove('list-col-resizing');
+  saveCfg();
+}
+window.addEventListener('pointerup', endListColDrag);
+window.addEventListener('pointercancel', endListColDrag);
+// 双击列宽手柄：恢复该列默认宽度
+onPaneEl('listHeader', 'dblclick', (e) => {
+  const h = e.target.closest('.list-col-resizer');
+  if (!h) return;
+  const key = h.dataset.col;
+  if (!state.cfg?.listCols || !(key in state.cfg.listCols)) return;
+  delete state.cfg.listCols[key];
+  applyListCols();
+  saveCfg();
+});
+
+const searchTimers = [0, 0];
+
+/** 清空按钮始终显示：输入框为空时仅降低不透明度 */
+function syncSearchClear() {
+  const btn = $('searchClear');
+  const input = $('searchInput');
+  if (btn && input) btn.classList.toggle('is-idle', !(input.value || '').trim());
+}
+
+/** 搜索框输入：防抖过滤 + 更新清空按钮；有内容时收起历史面板 */
+onPaneEl('searchInput', 'input', (e, i) => {
+  syncSearchClear();
+  if (($('searchInput').value || '').trim()) hideSearchHistory();
+  else showSearchHistory();
+  clearTimeout(searchTimers[i]);
+  searchTimers[i] = setTimeout(applyFilter, 200);
+});
+
+/** 回车立即搜索并记入历史；Esc 关闭历史面板 */
+onPaneEl('searchInput', 'keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    pushSearchHistory($('searchInput').value);
+    hideSearchHistory();
+    applyFilter();
+  } else if (e.key === 'Escape') {
+    hideSearchHistory();
+  }
+});
+
+// 聚焦显示历史，失焦延时关闭（留出点击时间）
+onPaneEl('searchInput', 'focus', () => {
+  showSearchHistory();
+});
+onPaneEl('searchInput', 'blur', () => {
+  // 失焦（点结果、点别处）说明这次查询用过了，记入历史
+  pushSearchHistory($('searchInput').value);
+  setTimeout(hideSearchHistory, 160);
+});
+
+/** 清空按钮：只清空输入框内容（不动搜索历史、范围与索引） */
+onPaneEl('searchClear', 'click', () => {
+  $('searchInput').value = '';
+  syncSearchClear();
+  hideSearchHistory();
+  applyFilter();
+}, null, false);
+
+/** 搜索图标：聚焦输入框并展开历史 */
+onPaneEl('searchIcon', 'click', () => {
+  $('searchInput').focus();
+  showSearchHistory();
+}, null, false);
+
+// ─── 搜索历史 ───
+function pushSearchHistory(raw) {
+  const q = (raw || '').trim();
+  if (!q) return;
+  const prev = Array.isArray(state.cfg.searchHistory) ? state.cfg.searchHistory : [];
+  const list = prev.filter((x) => x !== q);
+  list.unshift(q);
+  state.cfg.searchHistory = list.slice(0, 12);
+  saveCfg();
+}
+
+function renderSearchHistory() {
+  const box = $('searchHistory');
+  if (!box) return;
+  const list = Array.isArray(state.cfg?.searchHistory) ? state.cfg.searchHistory : [];
+  const head = '<div class="search-history__head"><span>搜索历史</span>'
+    + (list.length ? '<button class="search-history__clear" data-act="clear">清空</button>' : '')
+    + '</div>';
+  if (!list.length) {
+    box.innerHTML = head + '<div class="search-history__empty">暂无搜索历史</div>';
+    return;
+  }
+  box.innerHTML = head + list.map((q, i) =>
+    `<div class="search-history__item" data-i="${i}">`
+    + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5l3 2"/></svg>'
+    + `<span>${escapeHtml(q)}</span>`
+    + `<button class="search-history__del" data-act="del" data-i="${i}" title="删除">×</button>`
+    + '</div>').join('');
+}
+
+function showSearchHistory() {
+  const box = $('searchHistory');
+  const input = $('searchInput');
+  if (!box || !input) return;
+  // 只在输入框为空时弹出历史（有内容时看结果，不挡视线）
+  if ((input.value || '').trim()) {
+    box.hidden = true;
+    return;
+  }
+  renderSearchHistory();
+  box.hidden = false;
+}
+
+function hideSearchHistory() {
+  document.querySelectorAll('.search-history').forEach((b) => { b.hidden = true; });
+}
+
+// 历史面板：点击条目 / 删除 / 清空
+onPaneEl('searchHistory', 'pointerdown', (e) => {
+  e.preventDefault(); // 阻止输入框失焦
+  e.stopPropagation();
+  const list = state.cfg.searchHistory || [];
+  if (e.target.closest('[data-act="clear"]')) {
+    state.cfg.searchHistory = [];
+    saveCfg();
+    renderSearchHistory();
+    return;
+  }
+  const item = e.target.closest('.search-history__item');
+  if (!item) return;
+  const i = Number(item.dataset.i);
+  if (e.target.closest('[data-act="del"]')) {
+    list.splice(i, 1);
+    state.cfg.searchHistory = list;
+    saveCfg();
+    renderSearchHistory();
+    return;
+  }
+  const q = list[i];
+  if (q) {
+    pushSearchHistory(q); // 复用的词移到最前
+    $('searchInput').value = q;
+    syncSearchClear();
+    hideSearchHistory();
+    applyFilter();
+  }
+}, null, false);
+
+document.addEventListener('pointerdown', (e) => {
+  if (!e.target.closest('.search-wrap')) hideSearchHistory();
+});
+
+// ─── 统一的自定义下拉菜单（原生 select 弹层太丑，替换为玻璃质感） ───
+let uiSelectMenu = null;
+
+function closeUiSelect() {
+  if (uiSelectMenu) {
+    uiSelectMenu.remove();
+    uiSelectMenu = null;
+  }
+}
+
+function openUiSelect(sel) {
+  if (uiSelectMenu && uiSelectMenu.__sel === sel) {
+    closeUiSelect();
+    return;
+  }
+  closeUiSelect();
+  if (!sel || sel.disabled || sel.multiple) return;
+  const opts = Array.from(sel.options);
+  if (!opts.length) return;
+
+  const menu = document.createElement('div');
+  menu.className = 'ui-select-menu';
+  menu.innerHTML = opts.map((o, i) =>
+    `<button type="button" class="ui-select-item${o.value === sel.value ? ' is-active' : ''}" data-i="${i}">`
+    + `${escapeHtml(o.textContent || '')}</button>`).join('');
+  document.body.appendChild(menu);
+
+  const r = sel.getBoundingClientRect();
+  menu.style.minWidth = `${Math.max(150, Math.round(r.width))}px`;
+  // 高度自适应：按触发控件上下可用空间决定展开方向与最大高度，避免被窗口裁切
+  const MARGIN = 8, GAP = 6;
+  const naturalH = menu.scrollHeight + 2; // 含上下边框
+  const below = window.innerHeight - r.bottom - MARGIN - GAP;
+  const above = r.top - MARGIN - GAP;
+  const downward = below >= Math.min(naturalH, above);
+  const avail = Math.max(96, downward ? below : above);
+  const mh = Math.min(naturalH, avail);
+  menu.style.maxHeight = `${Math.round(mh)}px`;
+  const mw = menu.offsetWidth;
+  const top = downward ? r.bottom + GAP : Math.max(MARGIN, r.top - mh - GAP);
+  const left = Math.min(Math.max(8, r.left), window.innerWidth - mw - 8);
+  menu.style.top = `${Math.round(top)}px`;
+  menu.style.left = `${Math.round(left)}px`;
+  menu.__sel = sel;
+  uiSelectMenu = menu;
+
+  menu.addEventListener('pointerdown', (e) => e.preventDefault());
+  menu.addEventListener('click', (e) => {
+    const b = e.target.closest('.ui-select-item');
+    if (!b) return;
+    const o = opts[Number(b.dataset.i)];
+    if (!o) return;
+    sel.value = o.value;
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    closeUiSelect();
+  });
+}
+
+// 捕获阶段拦截：阻止原生弹层，改用自己的菜单
+document.addEventListener('mousedown', (e) => {
+  const sel = e.target.closest('select');
+  if (sel) {
+    if (sel.disabled || sel.multiple) return;
+    e.preventDefault();
+    e.stopPropagation();
+    openUiSelect(sel);
+    return;
+  }
+  if (uiSelectMenu && !e.target.closest('.ui-select-menu')) closeUiSelect();
+}, true);
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') closeUiSelect();
+});
+window.addEventListener('resize', closeUiSelect);
+window.addEventListener('blur', closeUiSelect);
+
+// ─── 搜索结果翻页（状态栏） ───
+/** 当前分页状态：每页条数 / 可达总数 / 总页数 / 当前页 */
+function searchPagerState() {
+  const size = state.searchPageSize || Math.max(50, Math.min(1000, state.cfg?.searchPageSize || 200));
+  const total = Math.min(state.searchTotal || 0, state.searchReachable ?? state.searchTotal ?? 0);
+  const pages = Math.max(1, Math.ceil(total / size));
+  const cur = Math.min(pages, Math.floor((state.searchOffset || 0) / size) + 1);
+  return { size, total, pages, cur };
+}
+
+/** 跳到指定页（1 基）；越界自动夹到首/末页 */
+function gotoSearchPageTo(page) {
+  const raw = ($('searchInput').value || '').trim();
+  if (!raw || state.cfg?.searchScope !== 'global' || state.searchMode !== 'global') return;
+  const { size, pages, cur } = searchPagerState();
+  const next = Math.min(pages, Math.max(1, Math.round(Number(page) || cur)));
+  if (next === cur) return;
+  state.searchOffset = (next - 1) * size;
+  applyGlobalFilter(raw, state.cfg.filterKind || 'all');
+  $('scroller').scrollTop = 0;
+}
+
+function gotoSearchPage(delta) {
+  gotoSearchPageTo(searchPagerState().cur + delta);
+}
+
+onPaneEl('searchFirst', 'click', () => gotoSearchPageTo(1), null, false);
+onPaneEl('searchPrev', 'click', () => gotoSearchPage(-1), null, false);
+onPaneEl('searchNext', 'click', () => gotoSearchPage(1), null, false);
+onPaneEl('searchLast', 'click', () => gotoSearchPageTo(searchPagerState().pages), null, false);
+// 页码输入框：回车跳转，Esc / 失焦还原为当前页
+onPaneEl('searchPageInput', 'keydown', (e) => {
+  if (e.key === 'Enter') {
+    gotoSearchPageTo(e.target.value);
+    e.target.blur();
+  } else if (e.key === 'Escape') {
+    e.target.value = String(searchPagerState().cur);
+    e.target.blur();
+  }
+}, null, false);
+onPaneEl('searchPageInput', 'blur', (e) => {
+  e.target.value = String(searchPagerState().cur);
+}, null, false);
+
+// 搜索范围切换：本目录 ↔ 全盘（NTFS 索引）
+onPaneEl('searchScope', 'click', () => {
+  setSearchScope((state.cfg?.searchScope || 'dir') === 'global' ? 'dir' : 'global');
+}, null, false);
+
+// ─── 全盘索引状态（设置页展示 + 事件推送） ───
+listen('search-index', (ev) => {
+  const wasReady = state.searchReady;
+  state.searchStatus = ev.payload;
+  state.searchReady = ev.payload.phase === 'ready';
+  renderSearchIndexUI();
+  // 索引刚就绪：如果当前在全盘范围且有关键词，自动补一次查询
+  if (!wasReady && state.searchReady && state.cfg?.searchScope === 'global') {
+    const q = ($('searchInput').value || '').trim();
+    if (q) applyFilter();
+  }
+}).catch(() => {});
+
+function renderSearchIndexUI() {
+  const st = state.searchStatus;
+  const on = !!state.cfg?.searchEnabled;
+  $('setSearchEnabled')?.classList.toggle('on', on);
+  $('setSearchMediaOnly')?.classList.toggle('on', state.cfg?.searchMediaOnly !== false);
+  const el = $('searchIndexStats');
+  if (!el) return;
+  if (!st) { el.textContent = '…'; return; }
+  const phase = {
+    idle: '空闲', loading: '加载索引…', scanning: '全量扫描中…',
+    incremental: '增量更新中…', ready: '就绪', error: '异常', disabled: '已关闭',
+  }[st.phase] || st.phase;
+  const mb = ((st.indexBytes || 0) / 1048576).toFixed(1);
+  const vols = (st.volumes || []).map((v) => `${v.root} ${v.entries.toLocaleString()}`).join(' · ');
+  el.textContent = `${phase} · ${(st.total || 0).toLocaleString()} 条 · ${mb} MB${
+    vols ? ' · ' + vols : ''}${st.message ? ' · ' + st.message : ''}`;
+  const p = $('searchIndexPath');
+  if (p) p.textContent = st.indexPath || '—';
+}
+
+async function refreshSearchStatus() {
+  try {
+    state.searchStatus = await invoke('search_index_status');
+    state.searchReady = state.searchStatus?.phase === 'ready';
+    renderSearchIndexUI();
+  } catch { /* 索引未初始化：忽略 */ }
+}
+
+$('btnBack').addEventListener('click', goBack); // 后退（历史记录）
 $('btnRefresh').addEventListener('click', () => {
   // L230：穿透中刷新仍按穿透递归扫描
   openDirectory(state.currentDir, state.penetrate ? { deep: true } : {});
@@ -6047,10 +8800,38 @@ function goUp() {
   if (parent !== state.currentDir) openDirectory(parent);
 }
 
+// ─────────── 后退（每栏独立历史） ───────────
+let historyArmed = false;
+
+/** 记录一次目录跳转（'' 代表首页） */
+function pushBackEntry(dir) {
+  if (!Array.isArray(state.backStack)) state.backStack = [];
+  const stack = state.backStack;
+  if (stack.length && stack[stack.length - 1] === dir) return;
+  stack.push(dir);
+  if (stack.length > 100) stack.shift();
+  updateBackBtn();
+}
+
+function updateBackBtn() {
+  const btn = document.getElementById('btnBack');
+  if (btn) btn.disabled = !(state.backStack && state.backStack.length);
+}
+
+async function goBack() {
+  const stack = state.backStack;
+  if (!stack || !stack.length) return;
+  const target = stack.pop();
+  updateBackBtn();
+  if (!target) { showHomeTab({ fromBack: true }); return; }
+  await openDirectory(target, { fromBack: true });
+}
+
 
 async function pickRoot() {
   try {
     const [dir, items] = await invoke('pick_and_list');
+    if (historyArmed && state.currentDir) pushBackEntry(state.currentDir);
     state.rootDir = dir;
     state.currentDir = dir;
     if (state.cfg) state.cfg.lastDir = dir;
@@ -6070,6 +8851,7 @@ async function pickRoot() {
     applyFilter();
     saveCfg();
     revealInTree(dir);
+    if ($('hoverTreePanel')?.classList.contains('ht-show')) revealInTree(dir, $('hoverTree')).catch(() => {});
   } catch (e) {
     if (!String(e).includes('未选择')) setStatus(String(e), true);
   }
@@ -6081,6 +8863,7 @@ async function pickRoot() {
 function applySidebarVisible() {
   const on = state.cfg?.sidebarVisible !== false;
   $('sidebar').classList.toggle('hidden', !on);
+  applyHoverTreeCfg(); // 左侧栏显示时收起悬浮目录树
   renderVirtual(); // 文件区宽度变化 → 重算网格
 }
 
@@ -6095,10 +8878,42 @@ let immersiveAutoFs = false;   // 记录是否由沉浸模式自动进入全屏
 let immersionIdleTimer = null;
 let immersionToastTimer = null;
 
+// ─── 沉浸模式顶部悬浮面板：进入时把 标题栏 / 标签页行 / 工具栏 移入面板，退出时还原 ───
+const immersiveBars = [];   // { el, parent, before }
+
+function mountImmersiveBars() {
+  const host = $('immersiveTopHost');
+  if (!host) return;
+  for (const id of ['titlebar', 'paneTabRow', 'toolbar']) {
+    const el = $(id);
+    if (!el || el.parentElement === host) continue;
+    immersiveBars.push({ el, parent: el.parentElement, before: el.nextElementSibling });
+    host.appendChild(el);
+  }
+}
+
+function unmountImmersiveBars() {
+  // 逆序还原：工具栏先归位，标签页行的 before(工具栏) 才有效
+  for (let i = immersiveBars.length - 1; i >= 0; i--) {
+    const { el, parent, before } = immersiveBars[i];
+    const anchor = before?.parentElement === parent ? before : null;
+    parent.insertBefore(el, anchor);
+  }
+  immersiveBars.length = 0;
+}
+
 async function setImmersive(on) {
   document.body.classList.toggle('immersive', on);
-  const bar = $('immersionBar');
+  // 沉浸按钮：开启/退出共用，进入后点亮并切换标题
+  const immBtn = $('btnImmersion');
+  if (immBtn) {
+    immBtn.classList.toggle('on', on);
+    immBtn.title = on ? '退出沉浸模式 (Esc)' : '沉浸模式（只显示文件区）';
+  }
+  applyHoverTreeCfg(); // 沉浸模式视同左侧栏隐藏 → 悬浮目录树可用
+  const topPanel = $('immersiveTopPanel');
   if (on) {
+    mountImmersiveBars();
     // L65：已全屏时保持全屏（不翻转状态）；未全屏且设置开启才自动全屏
     if (state.cfg?.immersiveFullscreen !== false) {
       try {
@@ -6109,7 +8924,10 @@ async function setImmersive(on) {
         }
       } catch { /* 忽略 */ }
     }
-    bar.classList.remove('immersion-show');
+    topPanel?.classList.remove('itp-show');
+    $('immersiveBottomPanel')?.classList.remove('ibp-show');
+    syncBottomPager();
+    if (immersionIdleTimer) { clearTimeout(immersionIdleTimer); immersionIdleTimer = null; }
     // 进入时顶部显示「ESC 退出沉浸模式」，1 秒后缓慢消失
     const toast = $('immersionToast');
     if (toast) {
@@ -6122,8 +8940,10 @@ async function setImmersive(on) {
       }, 1000);
     }
   } else {
-    bar.classList.remove('immersion-show');
-    clearTimeout(immersionIdleTimer);
+    topPanel?.classList.remove('itp-show');
+    $('immersiveBottomPanel')?.classList.remove('ibp-show');
+    unmountImmersiveBars();
+    if (immersionIdleTimer) { clearTimeout(immersionIdleTimer); immersionIdleTimer = null; }
     clearTimeout(immersionToastTimer);
     const toast = $('immersionToast');
     if (toast) { toast.classList.remove('show'); toast.classList.add('hidden'); }
@@ -6135,10 +8955,12 @@ async function setImmersive(on) {
   }
   syncFsDragBlock();
   renderVirtual(); // 文件区尺寸变化 → 重算列数/行高
+  // 退出沉浸后元信息面板重新可见：重建内嵌播放器
+  if (!on && state.selected >= 0) showInfo(state.selected);
 }
 
-$('btnImmersion').addEventListener('click', () => setImmersive(true));
-$('btnImmersionExit').addEventListener('click', () => setImmersive(false));
+$('btnImmersion').addEventListener('click', () =>
+  setImmersive(!document.body.classList.contains('immersive')));
 
 // L123/L318-9：工具栏自动播放开关（点亮显关键色，与设置面板状态同步；切换立即生效）
 function syncAutoplayBtn() {
@@ -6152,25 +8974,236 @@ $('btnAutoplay')?.addEventListener('click', () => {
   if (state.cfg.videoAutoplay !== false) scheduleAutoPreviews();
   else recycleAutoPreviews();
 });
-// L65：沉浸模式下仅鼠标移到顶部 48px 才显示退出按钮，离开后缓慢隐藏
+// L65：沉浸模式下鼠标移到顶部 8px 才滑出顶部功能面板，离开后缓慢收起
 document.addEventListener('mousemove', (e) => {
   if (!document.body.classList.contains('immersive')) return;
-  const bar = $('immersionBar');
-  if (e.clientY <= 48) {
-    bar.classList.add('immersion-show');
-    clearTimeout(immersionIdleTimer);
-  } else if (bar.classList.contains('immersion-show') && !bar.matches(':hover')) {
-    clearTimeout(immersionIdleTimer);
+  if (document.body.classList.contains('perf-mode')) return; // 表演中改由设置面板接管顶部
+  const panel = $('immersiveTopPanel');
+  if (!panel) return;
+  // 预览器打开时不触发（面板层级低于预览器）
+  if (!$('viewer')?.classList.contains('hidden')) {
+    panel.classList.remove('itp-show');
+    return;
+  }
+  if (e.clientY <= 8) {
+    if (immersionIdleTimer) { clearTimeout(immersionIdleTimer); immersionIdleTimer = null; }
+    panel.classList.add('itp-show');
+  } else if (panel.classList.contains('itp-show') && !panel.matches(':hover') && !immersionIdleTimer) {
+    // 已在倒计时则不重置：鼠标持续移动也要按时收起
     immersionIdleTimer = setTimeout(() => {
-      if (!bar.matches(':hover')) bar.classList.remove('immersion-show');
-    }, 1200);
+      immersionIdleTimer = null;
+      if (!panel.matches(':hover')) panel.classList.remove('itp-show');
+    }, 220);
   }
 });
 
+// 沉浸模式下：全盘搜索结果存在分页时，鼠标贴底 8px 滑出分页悬浮面板
+let bottomPagerHideTimer = null;
+
+/** 当前是否真的有分页可操作（全盘搜索 + 多于 1 页） */
+function bottomPagerAvailable() {
+  const pager = $('searchPager');
+  return !!pager && !pager.hidden && searchPagerState().pages > 1;
+}
+
+/** 底部悬浮分页面板随当前分栏的分页状态同步 */
+function syncBottomPager() {
+  const panel = $('immersiveBottomPanel');
+  if (!panel) return;
+  if (!bottomPagerAvailable()) {
+    panel.classList.remove('ibp-show');
+    return;
+  }
+  const { pages, cur } = searchPagerState();
+  $('ibpInfo').textContent = `全盘命中 ${state.searchTotal ?? 0} 项`;
+  const inp = $('ibpInput');
+  if (inp && document.activeElement !== inp) inp.value = String(cur);
+  $('ibpTotal').textContent = `/ ${pages}`;
+  $('ibpFirst').disabled = $('ibpPrev').disabled = cur <= 1;
+  $('ibpNext').disabled = $('ibpLast').disabled = cur >= pages;
+}
+
+document.addEventListener('mousemove', (e) => {
+  const panel = $('immersiveBottomPanel');
+  if (!panel) return;
+  const viewerOpen = !$('viewer')?.classList.contains('hidden');
+  if (!document.body.classList.contains('immersive')
+    || document.body.classList.contains('perf-mode')
+    || viewerOpen
+    || !bottomPagerAvailable()) {
+    if (panel.classList.contains('ibp-show')) panel.classList.remove('ibp-show');
+    if (bottomPagerHideTimer) { clearTimeout(bottomPagerHideTimer); bottomPagerHideTimer = null; }
+    return;
+  }
+  if (e.clientY >= window.innerHeight - 8) {
+    if (bottomPagerHideTimer) { clearTimeout(bottomPagerHideTimer); bottomPagerHideTimer = null; }
+    panel.classList.add('ibp-show');
+  } else if (panel.classList.contains('ibp-show') && !panel.matches(':hover') && !bottomPagerHideTimer) {
+    // 已在倒计时则不重置：鼠标持续移动也要按时收起
+    bottomPagerHideTimer = setTimeout(() => {
+      bottomPagerHideTimer = null;
+      if (!panel.matches(':hover')) panel.classList.remove('ibp-show');
+    }, 220);
+  }
+});
+
+$('ibpFirst')?.addEventListener('click', () => gotoSearchPageTo(1));
+$('ibpPrev')?.addEventListener('click', () => gotoSearchPage(-1));
+$('ibpNext')?.addEventListener('click', () => gotoSearchPage(1));
+$('ibpLast')?.addEventListener('click', () => gotoSearchPageTo(searchPagerState().pages));
+$('ibpInput')?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    gotoSearchPageTo(e.target.value);
+    e.target.blur();
+  } else if (e.key === 'Escape') {
+    e.target.value = String(searchPagerState().cur);
+    e.target.blur();
+  }
+});
+$('ibpInput')?.addEventListener('blur', (e) => {
+  e.target.value = String(searchPagerState().cur);
+});
+
+// ═══════════════ 悬浮面板：目录树 / 收藏+集锦箱（左侧栏隐藏 / 沉浸模式时贴边滑出） ═══════════════
+/** 是否允许触发：左侧栏隐藏或沉浸模式（预览器/设置弹窗打开时不触发） */
+function hoverPanelsEligible() {
+  if (document.body.classList.contains('perf-mode')) return false; // 表演中由专用设置面板接管
+  if (!document.body.classList.contains('immersive') && state.cfg?.sidebarVisible !== false) return false;
+  if (!$('viewer')?.classList.contains('hidden')) return false;
+  if (!$('settingsModal')?.classList.contains('hidden')) return false;
+  return true;
+}
+
+/** 应用显示位置 / 背景不透明度设置（设置-界面） */
+function applyHoverTreeCfg() {
+  const panel = $('hoverTreePanel');
+  if (!panel) return;
+  const side = state.cfg?.hoverTreeSide === 'right' ? 'right' : 'left';
+  panel.classList.toggle('ht-left', side === 'left');
+  panel.classList.toggle('ht-right', side === 'right');
+  panel.style.setProperty('--ht-alpha', String(state.cfg?.hoverTreeOpacity ?? 0.72));
+  panel.style.setProperty('--hp-width', `${Math.round(state.cfg?.hoverPanelWidth ?? 300)}px`);
+  panel.style.setProperty('--hp-height', `${Math.round(state.cfg?.hoverPanelHeight ?? 1000)}px`);
+  panel.style.setProperty('--ht-blur', `${Math.round(state.cfg?.hoverTreeBlur ?? 18)}px`);
+  // 悬浮顶部栏面板：宽度（占窗口比例）/ 不透明度 / 模糊度
+  const topPanel = $('immersiveTopPanel');
+  if (topPanel) {
+    topPanel.style.setProperty('--itp-width', `${Math.round(state.cfg?.immersiveTopWidth ?? 82)}vw`);
+    topPanel.style.setProperty('--itp-height', `${Math.round(state.cfg?.immersiveTopHeight ?? 0)}px`);
+    topPanel.style.setProperty('--itp-alpha', String(state.cfg?.immersiveTopOpacity ?? 0.82));
+    topPanel.style.setProperty('--itp-blur', `${Math.round(state.cfg?.immersiveTopBlur ?? 18)}px`);
+  }
+  // 底部悬浮分页面板沿用顶部面板的玻璃参数（不透明度 / 模糊度）
+  const bottomPanel = $('immersiveBottomPanel');
+  if (bottomPanel) {
+    bottomPanel.style.setProperty('--itp-alpha', String(state.cfg?.immersiveTopOpacity ?? 0.82));
+    bottomPanel.style.setProperty('--itp-blur', `${Math.round(state.cfg?.immersiveTopBlur ?? 18)}px`);
+  }
+  if (!hoverPanelsEligible()) { clearHoverTreeHide(); panel.classList.remove('ht-show'); }
+}
+
+/** 面板纵向作用带（与面板居中高度对齐，上下各留 24px 容差） */
+function hoverPanelBand(panel) {
+  const h = panel?.offsetHeight || 480;
+  const top = (window.innerHeight - h) / 2;
+  return { top: top - 24, bottom: top + h + 24 };
+}
+
+/** 鼠标是否落在面板的贴边触发区（边缘 8px + 面板纵向作用带） */
+function hoverPanelHit(panel, e) {
+  const side = panel.classList.contains('ht-right') ? 'right' : 'left';
+  const nearEdge = side === 'left' ? e.clientX <= 8 : e.clientX >= window.innerWidth - 8;
+  if (!nearEdge) return false;
+  const band = hoverPanelBand(panel);
+  return e.clientY >= band.top && e.clientY <= band.bottom;
+}
+
+async function showHoverTree() {
+  if (!hoverPanelsEligible()) return;
+  const panel = $('hoverTreePanel');
+  const wasHidden = !panel.classList.contains('ht-show');
+  panel.classList.add('ht-show');
+  if (!hoverTreeRendered) {
+    hoverTreeRendered = true;
+    await renderTreeInto($('hoverTree'));
+    if (state.currentDir) revealInTree(state.currentDir, $('hoverTree')).catch(() => {});
+  } else if (wasHidden && state.currentDir) {
+    // 与左侧栏一致：每次滑出都定位到当前目录（逐级展开 + 滚动到舒适位置）
+    revealInTree(state.currentDir, $('hoverTree')).catch(() => {});
+  }
+}
+
+/** 清除待执行的收起定时器 */
+function clearHoverTreeHide() {
+  if (hoverTreeHideTimer) { clearTimeout(hoverTreeHideTimer); hoverTreeHideTimer = null; }
+}
+
+/** 延迟收起：避免鼠标从边缘移入面板的途中闪退 */
+function scheduleHideHoverTree() {
+  if (hoverTreeHideTimer) return; // 已在倒计时：不因鼠标继续移动而反复顺延
+  hoverTreeHideTimer = setTimeout(() => {
+    hoverTreeHideTimer = null;
+    const panel = $('hoverTreePanel');
+    if (panel && !panel.matches(':hover')) panel.classList.remove('ht-show');
+  }, 220);
+}
+
+function hideHoverTree() {
+  clearHoverTreeHide();
+  $('hoverTreePanel')?.classList.remove('ht-show');
+}
+
+// 贴边 8px 且落在面板高度范围内 → 滑出；离开面板 → 稍后收起
+document.addEventListener('mousemove', (e) => {
+  const panel = $('hoverTreePanel');
+  if (!panel) return;
+  if (!hoverPanelsEligible()) {
+    if (panel.classList.contains('ht-show') || hoverTreeHideTimer) hideHoverTree();
+    return;
+  }
+  if (hoverPanelHit(panel, e)) {
+    clearHoverTreeHide();
+    showHoverTree();
+  } else if (panel.classList.contains('ht-show') && !panel.matches(':hover')) {
+    scheduleHideHoverTree();
+  }
+});
+
+// 面板内点击：目录树 + 收藏/集锦（与左侧栏同一套逻辑）
+$('hoverTreePanel').addEventListener('click', async (e) => {
+  const quick = e.target.closest('#hoverQuickList .quick-item');
+  if (quick) {
+    hideHoverTree();
+    if (quick.dataset.path) await openDirectory(quick.dataset.path);
+    return;
+  }
+  const node = e.target.closest('#hoverTree .tree-node[data-path]');
+  if (node) { await activateTreeNode(node, e); return; }
+  if (e.target.closest('#hoverFavColsBtn')) { toggleFavCols(); return; }
+  if (e.target.closest('#hoverFavToggle')) { toggleFavCollapsed(); return; }
+  if (e.target.closest('#hoverAddFav')) {
+    if (addFavorite(state.currentDir)) setStatus('已收藏当前目录');
+    return;
+  }
+  if (e.target.closest('#hoverColToggle')) { toggleCollectionCollapsed(); return; }
+  if (e.target.closest('#hoverColViewBtn')) { toggleCollectionView(); return; }
+  if (e.target.closest('#hoverColModeBtn')) { toggleCollectionMode(); return; }
+  const box = e.target.closest('#hoverColTabs button[data-box]');
+  if (box) { await setCollectionIdx(Number(box.dataset.box)); return; }
+  await handleFavCollectionClick(e);
+});
+
 // ═══════════════ 面板拖拽 ═══════════════
+// 元信息按钮：面板开启时点亮
+function syncInfoPanelBtn() {
+  $('btnInfoPanel')?.classList.toggle('on', !$('infoPanel').classList.contains('hidden'));
+}
 $('btnInfoPanel').addEventListener('click', () => {
   state.cfg.infoPanelVisible = !(state.cfg.infoPanelVisible ?? true);
   $('infoPanel').classList.toggle('hidden', !state.cfg.infoPanelVisible);
+  syncInfoPanelBtn();
+  // 展开面板时重建内容：隐藏期间不挂载视频，避免后台播放
+  if (state.cfg.infoPanelVisible && state.selected >= 0) showInfo(state.selected);
   saveCfg();
 });
 
@@ -6317,8 +9350,8 @@ window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') closeSettings();
     return;
   }
-  // 画廊表演设置面板打开时：F2 / Esc 关闭
-  if (!$('perfModal').classList.contains('hidden')) {
+  // 画廊表演设置面板（居中弹窗）打开时：F2 / Esc 关闭；演出中的顶部悬浮形态不拦截 Esc
+  if (!$('perfModal').classList.contains('hidden') && !$('perfModal').classList.contains('perf-dock')) {
     if (e.key === 'Escape' || e.key === 'F2') { closePerfSettings(); e.preventDefault(); }
     return;
   }
@@ -6335,7 +9368,11 @@ window.addEventListener('keydown', (e) => {
   }
   if (e.key === 'F2') {
     // F2 弹出 / 关闭设置面板（表演内外均可呼出预先配置）
-    if ($('perfModal').classList.contains('hidden')) openPerfSettings();
+    const pm = $('perfModal');
+    if (pm.classList.contains('perf-dock')) {
+      if (pm.classList.contains('show')) closePerfSettings();
+      else showPerfDock();
+    } else if (pm.classList.contains('hidden')) openPerfSettings();
     else closePerfSettings();
     e.preventDefault(); return;
   }
@@ -6381,13 +9418,26 @@ window.addEventListener('keydown', (e) => {
   }
 
   if (!$('viewer').classList.contains('hidden')) {
+    // 字幕设置面板打开时：Esc 先收起面板
+    if (e.key === 'Escape' && !$('subtitlePanel').classList.contains('hidden')) {
+      toggleSubtitlePanel(false);
+      e.preventDefault();
+      return;
+    }
     // 预览模式：Esc / 上下文件 + 播放器控制键
     if (matchShortcut(ls.viewerClose ?? 'Escape', e)) { closeViewer(); e.preventDefault(); return; }
     // L255：Del 移入回收站；Shift+Del 永久删除（右键菜单也有入口）
     if (e.key === 'Delete') { deleteViewerItem(e.shiftKey); e.preventDefault(); return; }
+    const isVideo = !$('viewerVideo').classList.contains('hidden');
+    // 左右方向键：视频快退 / 快进（步长取设置）；图片仍用左右方向键切换文件
+    if (isVideo && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+      const step = Number(state.cfg?.videoSeekStep ?? 10);
+      seekViewerBy(e.key === 'ArrowLeft' ? -step : step);
+      e.preventDefault(); return;
+    }
     // 可配置键 + 固定别名（方向键 / A / D）都能切上下文件
-    const prevKey = matchShortcut(ls.viewerPrev ?? 'a', e) || e.key === 'ArrowLeft' || e.key.toLowerCase() === 'a';
-    const nextKey = matchShortcut(ls.viewerNext ?? 'd', e) || e.key === 'ArrowRight' || e.key.toLowerCase() === 'd';
+    const prevKey = matchShortcut(ls.viewerPrev ?? 'a', e) || (!isVideo && e.key === 'ArrowLeft') || e.key.toLowerCase() === 'a';
+    const nextKey = matchShortcut(ls.viewerNext ?? 'd', e) || (!isVideo && e.key === 'ArrowRight') || e.key.toLowerCase() === 'd';
     if (prevKey) { viewerStep(-1); e.preventDefault(); return; }
     if (nextKey) { viewerStep(1); e.preventDefault(); return; }
     // L139：Enter 走播放全屏统一入口（场景1/2回到文件预览；场景3切换播放全屏）
@@ -6398,19 +9448,19 @@ window.addEventListener('keydown', (e) => {
       }
       return;
     }
-    const isVideo = !$('viewerVideo').classList.contains('hidden');
     if (e.code === 'Space') { if (isVideo) toggleVideoPlay(); e.preventDefault(); return; }
     // L129/L136：F 在预览器内 = 播放全屏统一入口
     if (e.key.toLowerCase() === 'f') { viewerFullscreenAction(); e.preventDefault(); return; }
     // L237：预览器内的纯 M 仍是视频静音（Ctrl+M 已在全局作为卡片静音处理）
     if (!e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'm' && isVideo) { $('videoMute').click(); e.preventDefault(); return; }
     if (e.key.toLowerCase() === 'l' && isVideo) { $('videoPlayMode').click(); e.preventDefault(); return; } // L151：L 键改为切换播放模式
-    // 上下方向键：音量增减（步长 5%）
+    // 上下方向键：音量增减（步长 5%），同时弹出 OSD 读数
     if (e.key === 'ArrowUp' && isVideo) {
       const cur = Number($('videoVol').value);
       const v = Math.min(100, cur + 5);
       $('videoVol').value = v;
       $('videoVol').dispatchEvent(new Event('input'));
+      viewerVolumeOsd(v);
       e.preventDefault(); return;
     }
     if (e.key === 'ArrowDown' && isVideo) {
@@ -6418,20 +9468,14 @@ window.addEventListener('keydown', (e) => {
       const v = Math.max(0, cur - 5);
       $('videoVol').value = v;
       $('videoVol').dispatchEvent(new Event('input'));
+      viewerVolumeOsd(v);
       e.preventDefault(); return;
     }
     // Q / E：视频快退 / 快进，步长取设置
     const k = e.key.toLowerCase();
     if ((k === 'q' || k === 'e') && isVideo) {
       const step = Number(state.cfg?.videoSeekStep ?? 10);
-      const dur = tcDur();
-      const curPos = tcTimeline ? tcCur() : (vVideo.currentTime || 0);
-      const target = Math.max(0, curPos + (k === 'q' ? -step : step));
-      if (tcTimeline) {
-        if (dur) seekTranscode(Math.min(target, dur - 0.5)); // 转码流：重启转码跳转
-      } else if (vVideo.duration) {
-        vVideo.currentTime = Math.min(target, vVideo.duration);
-      }
+      seekViewerBy(k === 'q' ? -step : step);
       e.preventDefault(); return;
     }
     return;
@@ -6451,6 +9495,28 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
+  // 元信息面板：空格暂停 / 播放内嵌视频（预览器、音频面板、表演模式已优先处理）
+  if (e.code === 'Space' && !e.ctrlKey && !e.metaKey && !e.altKey &&
+      e.target.tagName !== 'TEXTAREA' && !e.target.isContentEditable &&
+      !e.target.closest?.('button')) {
+    const iv = infoVideo;
+    if (iv && iv.isConnected && !$('infoPanel').classList.contains('hidden')) {
+      if (iv.paused) {
+        iv.play().then(() => peerPlayApply(iv.dataset.src, true, iv)).catch(() => {
+          if (!iv.muted) {
+            iv.muted = true;
+            iv.play().then(() => peerPlayApply(iv.dataset.src, true, iv)).catch(() => { /* 忽略 */ });
+          }
+        });
+      } else {
+        iv.pause();
+        peerPlayApply(iv.dataset.src, false, iv);
+      }
+      e.preventDefault();
+      return;
+    }
+  }
+
   // 常规多选键盘操作
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') { selectAll(); e.preventDefault(); return; }
   if (e.key === 'Escape') { selectNone(); return; }
@@ -6458,7 +9524,13 @@ window.addEventListener('keydown', (e) => {
   // 文件操作：Ctrl+C 复制 / Ctrl+X 剪切 / Ctrl+V 粘贴 / Del 删除
   if ((e.ctrlKey || e.metaKey) && !e.shiftKey) {
     const k = e.key.toLowerCase();
-    if (k === 'c') { copySelection(false); e.preventDefault(); return; }
+    if (k === 'c') {
+      // 元信息面板选中文字时交给浏览器复制，不触发文件复制
+      const sel = window.getSelection?.();
+      if (sel && !sel.isCollapsed && sel.toString().trim() &&
+          document.getElementById('infoBody')?.contains(sel.anchorNode)) return;
+      copySelection(false); e.preventDefault(); return;
+    }
     if (k === 'x') { copySelection(true); e.preventDefault(); return; }
     if (k === 'v') { pasteInto(state.currentDir); e.preventDefault(); return; }
   }
@@ -6519,7 +9591,7 @@ function moveSel(dx, dy) {
 // ═══════════════ 滚动监听 ═══════════════
 let rafPending = false;
 let galleryPrefetchLast = 0;
-scroller.addEventListener('scroll', () => {
+onPaneEl('scroller', 'scroll', () => {
   // L37：滚动中不暂停仍在视野内的预览；
   // rAF 内仅暂停已完全离开视野的视频，停止 250ms 后对齐可见性
   if (!rafPending) {
@@ -6596,6 +9668,15 @@ document.querySelectorAll('.settingsTab').forEach((b) =>
   b.addEventListener('click', () => switchTab(b.dataset.tab)));
 
 /** 打开弹窗时把 cfg 同步到控件（L93：外观项按当前生效主题读取） */
+// 强调色快捷色点：显示颜色并同步当前选中态
+function syncAccentPresets() {
+  const cur = ($('setAccent').value || '').toLowerCase();
+  document.querySelectorAll('#accentPresets .accentDot').forEach((dot) => {
+    dot.style.background = dot.dataset.color;
+    dot.classList.toggle('is-active', dot.dataset.color === cur);
+  });
+}
+
 function syncSettingsUI() {
   const c = state.cfg;
   $('setOpacity').value = Math.round((eff('windowOpacity') ?? 1) * 100);
@@ -6605,20 +9686,31 @@ function syncSettingsUI() {
     : '未选择';
   $('setWallpaperToggle').classList.toggle('on', !!eff('wallpaperEnabled'));
   $('setWallpaperOpacity').value = Math.round((eff('wallpaperOpacity') ?? 1) * 100);
+  $('setWallpaperOpacityVal').textContent = Math.round((eff('wallpaperOpacity') ?? 1) * 100) + '%';
   $('setWallSat').value = eff('wallSaturation') ?? 100; // L192
   $('setWallSatVal').textContent = (eff('wallSaturation') ?? 100) + '%';
   $('setWallBri').value = eff('wallBrightness') ?? 100;
   $('setWallBriVal').textContent = (eff('wallBrightness') ?? 100) + '%';
   $('setBlur').value = eff('backgroundBlur') ?? 0;
+  $('setBlurVal').textContent = (eff('backgroundBlur') ?? 0) + 'px';
   $('setMaskColor').value = eff('maskColor') || '#0f172a';
   $('setMaskOpacity').value = Math.round((eff('maskOpacity') ?? 0) * 100);
+  $('setMaskOpacityVal').textContent = Math.round((eff('maskOpacity') ?? 0) * 100) + '%';
   $('setTheme').value = c.theme ?? 'dark';
   $('setMica').classList.toggle('on', eff('micaEnabled') !== false);
   $('setAccent').value = eff('accentColor') || '#0ea5e9';
+  syncAccentPresets();
 
   $('setCacheDir').textContent = c.cacheDir || '默认（%APPDATA%）';
   $('setCacheLimit').value = c.cacheLimitMb ?? 512;
   $('setLru').classList.toggle('on', !!c.lruEnabled);
+  // 全盘搜索索引
+  $('setSearchEnabled').classList.toggle('on', !!c.searchEnabled);
+  $('setSearchMediaOnly').classList.toggle('on', c.searchMediaOnly !== false);
+  $('setSearchDays').value = c.searchRebuildDays ?? 7;
+  $('setSearchRefresh').value = c.searchRefreshMin ?? 10;
+  $('setSearchPageSize').value = c.searchPageSize ?? 200;
+  refreshSearchStatus();
   $('setFfmpegN').value = c.ffmpegConcurrency ?? 2;
   $('setOverscan').value = c.overscan ?? 2;
   $('setGalleryGap').value = c.galleryGap ?? 14; // L156
@@ -6633,6 +9725,7 @@ function syncSettingsUI() {
   $('setDblClick').value = c.doubleClickAction ?? 'viewer';
   $('setVideoAutoplay').classList.toggle('on', c.videoAutoplay !== false);
   $('setVideoAutoplayN').value = c.videoAutoplayLimit ?? 0;
+  $('setCardPlayVisible').value = c.cardPlayVisiblePct ?? 20;
   $('setVideoWheel').classList.toggle('on', c.videoWheelSwitch !== false);
   $('setVideoSeekStep').value = c.videoSeekStep ?? 10;
   $('setScreenshotHotkey').value = c.screenshotHotkey ?? 'F11';
@@ -6645,11 +9738,39 @@ function syncSettingsUI() {
   // L336：目录树系统/隐藏文件夹过滤
   $('setTreeHideSystem').classList.toggle('on', c.treeHideSystem !== false);
   $('setTreeShowHidden').classList.toggle('on', c.treeShowHidden === true);
+  // 悬浮目录树：位置 / 背景不透明度
+  $('setHoverTreeSide').value = c.hoverTreeSide === 'right' ? 'right' : 'left';
+  const htOpacity = Math.round((c.hoverTreeOpacity ?? 0.72) * 100);
+  $('setHoverTreeOpacity').value = htOpacity;
+  $('setHoverTreeOpacityVal').textContent = htOpacity + '%';
+  const hpWidth = Math.round(c.hoverPanelWidth ?? 300);
+  $('setHoverPanelWidth').value = hpWidth;
+  $('setHoverPanelWidthVal').textContent = hpWidth + 'px';
+  const hpHeight = Math.round(c.hoverPanelHeight ?? 1000);
+  $('setHoverPanelHeight').value = hpHeight;
+  $('setHoverPanelHeightVal').textContent = hpHeight + 'px';
+  const htBlur = Math.round(c.hoverTreeBlur ?? 18);
+  $('setHoverTreeBlur').value = htBlur;
+  $('setHoverTreeBlurVal').textContent = htBlur + 'px';
+  const topWidth = Math.round(c.immersiveTopWidth ?? 82);
+  $('setTopPanelWidth').value = topWidth;
+  $('setTopPanelWidthVal').textContent = topWidth + '%';
+  const topHeight = Math.round(c.immersiveTopHeight ?? 0);
+  $('setTopPanelHeight').value = topHeight;
+  $('setTopPanelHeightVal').textContent = topHeight > 0 ? topHeight + 'px' : '自动';
+  const topOpacity = Math.round((c.immersiveTopOpacity ?? 0.82) * 100);
+  $('setTopPanelOpacity').value = topOpacity;
+  $('setTopPanelOpacityVal').textContent = topOpacity + '%';
+  const topBlur = Math.round(c.immersiveTopBlur ?? 18);
+  $('setTopPanelBlur').value = topBlur;
+  $('setTopPanelBlurVal').textContent = topBlur + 'px';
   $('setListMeta').classList.toggle('on', c.listViewMeta !== false); // L341
+  applyHoverTreeCfg();
   refreshFfmpegStatus();
 
   $('setHotkey').value = c.globalHotkey ?? 'Shift+S';
   renderShortcutList();
+  syncSubtitleControls('setSub'); // 字幕设置 TAB
 }
 
 // ─── 外观 TAB：全部实时预览 + 节流保存（L93：外观项写入当前生效主题的覆盖） ───
@@ -6678,11 +9799,13 @@ $('setWallpaperToggle').addEventListener('click', (e) => {
 });
 $('setWallpaperOpacity').addEventListener('input', (e) => {
   setEff('wallpaperOpacity', Number(e.target.value) / 100);
+  $('setWallpaperOpacityVal').textContent = e.target.value + '%';
   applyAppearance();
   saveCfg();
 });
 $('setBlur').addEventListener('input', (e) => {
   setEff('backgroundBlur', Number(e.target.value));
+  $('setBlurVal').textContent = e.target.value + 'px';
   applyAppearance();
   saveCfg();
 });
@@ -6708,6 +9831,7 @@ $('setMaskColor').addEventListener('input', (e) => {
 });
 $('setMaskOpacity').addEventListener('input', (e) => {
   setEff('maskOpacity', Number(e.target.value) / 100);
+  $('setMaskOpacityVal').textContent = e.target.value + '%';
   applyAppearance();
   saveCfg();
 });
@@ -6726,8 +9850,22 @@ $('setMica').addEventListener('click', (e) => {
 });
 $('setAccent').addEventListener('input', (e) => {
   setEff('accentColor', e.target.value);
+  syncAccentPresets();
   applyAppearance();
   saveCfg();
+});
+$('accentPresets').addEventListener('click', (e) => {
+  const dot = e.target.closest('.accentDot');
+  if (!dot) return;
+  $('setAccent').value = dot.dataset.color;
+  $('setAccent').dispatchEvent(new Event('input'));
+});
+// 缓存上限快捷档位
+$('setCacheLimit').closest('.settingsRow').addEventListener('click', (e) => {
+  const chip = e.target.closest('.settingsChip');
+  if (!chip) return;
+  $('setCacheLimit').value = chip.dataset.cache;
+  $('setCacheLimit').dispatchEvent(new Event('input'));
 });
 
 // ─── L239：默认外观（深/浅两套参数 + 壁纸路径）的保存与恢复 ───
@@ -6811,6 +9949,11 @@ $('setVideoAutoplayN').addEventListener('input', (e) => {
   scheduleAutoPreviews();   // 放宽时补充挂载
   saveCfg();
 });
+$('setCardPlayVisible').addEventListener('input', (e) => {
+  state.cfg.cardPlayVisiblePct = Math.max(0, Math.min(100, Number(e.target.value) || 0));
+  saveCfg();
+  resumeVisiblePreviews(); // 阈值变化立即生效：不足比例的暂停，达标的起播
+});
 $('setVideoWheel').addEventListener('click', (e) => {
   state.cfg.videoWheelSwitch = !(state.cfg.videoWheelSwitch !== false);
   e.target.classList.toggle('on', state.cfg.videoWheelSwitch);
@@ -6885,10 +10028,81 @@ $('setTreeShowHidden').addEventListener('click', async (e) => {
   if (state.currentDir) revealInTree(state.currentDir).catch(() => {});
   saveCfg();
 });
+// 悬浮目录树：显示在左侧 / 右侧
+$('setHoverTreeSide').addEventListener('change', (e) => {
+  state.cfg.hoverTreeSide = e.target.value === 'right' ? 'right' : 'left';
+  applyHoverTreeCfg();
+  saveCfg();
+});
+// 悬浮目录树：背景不透明度（实时预览）
+$('setHoverTreeOpacity').addEventListener('input', (e) => {
+  const v = Number(e.target.value);
+  state.cfg.hoverTreeOpacity = v / 100;
+  $('setHoverTreeOpacityVal').textContent = v + '%';
+  applyHoverTreeCfg();
+  saveCfg();
+});
+// 悬浮目录树面板模糊度
+$('setHoverTreeBlur').addEventListener('input', (e) => {
+  const v = Number(e.target.value);
+  state.cfg.hoverTreeBlur = v;
+  $('setHoverTreeBlurVal').textContent = v + 'px';
+  applyHoverTreeCfg();
+  saveCfg();
+});
+// 悬浮面板宽度（目录树 / 收藏 / 集锦）
+$('setHoverPanelWidth').addEventListener('input', (e) => {
+  const v = Number(e.target.value);
+  state.cfg.hoverPanelWidth = v;
+  $('setHoverPanelWidthVal').textContent = v + 'px';
+  applyHoverTreeCfg();
+  saveCfg();
+});
+// 悬浮面板高度
+$('setHoverPanelHeight').addEventListener('input', (e) => {
+  const v = Number(e.target.value);
+  state.cfg.hoverPanelHeight = v;
+  $('setHoverPanelHeightVal').textContent = v + 'px';
+  applyHoverTreeCfg();
+  saveCfg();
+});
+// 沉浸模式顶部面板宽度（占窗口比例）
+$('setTopPanelWidth').addEventListener('input', (e) => {
+  const v = Number(e.target.value);
+  state.cfg.immersiveTopWidth = v;
+  $('setTopPanelWidthVal').textContent = v + '%';
+  applyHoverTreeCfg();
+  saveCfg();
+});
+// 沉浸模式顶部面板高度（0 = 自适应内容）
+$('setTopPanelHeight').addEventListener('input', (e) => {
+  const v = Number(e.target.value);
+  state.cfg.immersiveTopHeight = v;
+  $('setTopPanelHeightVal').textContent = v > 0 ? v + 'px' : '自动';
+  applyHoverTreeCfg();
+  saveCfg();
+});
+// 悬浮顶部栏面板不透明度
+$('setTopPanelOpacity').addEventListener('input', (e) => {
+  const v = Number(e.target.value);
+  state.cfg.immersiveTopOpacity = v / 100;
+  $('setTopPanelOpacityVal').textContent = v + '%';
+  applyHoverTreeCfg();
+  saveCfg();
+});
+// 悬浮顶部栏面板模糊度
+$('setTopPanelBlur').addEventListener('input', (e) => {
+  const v = Number(e.target.value);
+  state.cfg.immersiveTopBlur = v;
+  $('setTopPanelBlurVal').textContent = v + 'px';
+  applyHoverTreeCfg();
+  saveCfg();
+});
 // L341：列表视图信息列开关——切换后立即重绘文件区
 $('setListMeta').addEventListener('click', (e) => {
   state.cfg.listViewMeta = !(state.cfg.listViewMeta !== false);
   e.target.classList.toggle('on', state.cfg.listViewMeta);
+  applyListCols(); // 列模板随信息列开关变化
   renderVirtual();
   saveCfg();
 });
@@ -6915,6 +10129,66 @@ $('setLru').addEventListener('click', (e) => {
   state.cfg.lruEnabled = !state.cfg.lruEnabled;
   e.target.classList.toggle('on', state.cfg.lruEnabled);
   saveCfg();
+});
+
+// ─── 全盘搜索索引设置 ───
+$('setSearchEnabled').addEventListener('click', async (e) => {
+  const next = !state.cfg.searchEnabled;
+  state.cfg.searchEnabled = next;
+  e.target.classList.toggle('on', next);
+  saveCfg();
+  try {
+    const st = await invoke('search_index_set_enabled', { enabled: next });
+    state.searchStatus = st;
+    renderSearchIndexUI();
+    if (next && st.phase === 'error') setStatus(st.message || '启用失败', true);
+    else setStatus(next ? '全盘索引已启用，后台开始建库' : '全盘索引已关闭');
+  } catch (err) {
+    setStatus(String(err), true);
+  }
+});
+$('setSearchMediaOnly').addEventListener('click', (e) => {
+  state.cfg.searchMediaOnly = !(state.cfg.searchMediaOnly !== false);
+  e.target.classList.toggle('on', state.cfg.searchMediaOnly);
+  saveCfg();
+  setStatus('过滤策略已保存，下次全量重建生效');
+});
+$('setSearchDays').addEventListener('input', (e) => {
+  state.cfg.searchRebuildDays = Math.max(0, Math.min(365, Number(e.target.value) || 0));
+  saveCfg();
+});
+$('setSearchRefresh').addEventListener('input', (e) => {
+  state.cfg.searchRefreshMin = Math.max(0, Math.min(1440, Number(e.target.value) || 0));
+  saveCfg();
+});
+$('setSearchPageSize').addEventListener('input', (e) => {
+  state.cfg.searchPageSize = Math.max(50, Math.min(1000, Number(e.target.value) || 200));
+  saveCfg();
+  state.searchKey = '';
+  state.searchOffset = 0;
+  if (state.cfg.searchScope === 'global' && state.searchMode === 'global') applyFilter();
+});
+$('searchIndexUpdate').addEventListener('click', () => {
+  invoke('search_index_update')
+    .then(() => setStatus('已开始增量更新'))
+    .catch((err) => setStatus(String(err), true));
+});
+$('searchIndexRebuild').addEventListener('click', () => {
+  invoke('search_index_rebuild')
+    .then(() => setStatus('已开始全量重建'))
+    .catch((err) => setStatus(String(err), true));
+});
+$('searchIndexClear').addEventListener('click', async () => {
+  if (!(await askConfirm('清空全盘索引？下次启用会重新扫描全部磁盘。'))) return;
+  try {
+    await invoke('search_index_clear');
+    refreshSearchStatus();
+    setStatus('索引已清空');
+  } catch (err) { setStatus(String(err), true); }
+});
+$('searchElevate').addEventListener('click', () => {
+  invoke('search_elevate_and_restart')
+    .catch((err) => setStatus(String(err), true));
 });
 $('setFfmpegN').addEventListener('input', (e) => {
   state.cfg.ffmpegConcurrency = Math.max(1, Math.min(16, Number(e.target.value) || 2));
@@ -7090,6 +10364,7 @@ $('btnResetAll').addEventListener('click', async () => {
 // ═══════════════ 配置持久化（节流） ═══════════════
 let saveTimer;
 function saveCfg() {
+  persistDualSoon(); // 分栏记忆（视图模式/目录/标签页）随配置一起节流落盘
   clearTimeout(saveTimer);
   saveTimer = setTimeout(async () => {
     if (!state.cfg) return;
@@ -7227,6 +10502,8 @@ function perfCfg() {
     // 模式9 时空隧道（默认值 = 用户当前调校参数固化，2026-10-13）
     tunnelShape: 'hex', tunnelSpeed: 0.6, tunnelCount: 30,
     tunnelVideos: 6, tunnelStart: 30, // 起播点：进入距近端深度百分比才播
+    tunnelCoreVideos: 2, // 主轴同时播放视频卡张数（只播最前面几张，后面的不占性能）
+    tunnelWallVideos: 2, // 氛围卡同时播放视频卡上限
     tunnelCoreN: 6, tunnelCoreSize: 18, tunnelCoreGap: 1.1, tunnelCoreDrift: 6,
     tunnelVpx: 4, tunnelVpy: -1, tunnelStars: true,
     tunnelNearZ: 860, tunnelFarZ: 4550, // 近端穿出/远端进入平面（Z 消失点两翼）
@@ -7343,7 +10620,10 @@ async function perfEnsureVideo(path) {
     v.playsInline = true;
     v.preload = 'auto';
     v.src = convertFileSrc(playPath);
-    e = { v, last: 0 };
+    // last 必须记为「刚刚使用」：池满时 perfTrimPool 按 last 升序淘汰，
+    // 若新建元素 last=0，会被自己触发的这次回收立刻摘掉 src（尚未挂载 = 未连接），
+    // 表现为播放一段时间（池满 20）后新进主轴的卡片永远没有画面。
+    e = { v, last: performance.now() };
     perfVidPool.set(path, e);
     perfTrimPool();
     return e;
@@ -7358,7 +10638,7 @@ async function perfEnsureVideo(path) {
 
 /** 为表演视频创建悬浮控制条（不绑定任何 v 级监听器；更新由 perfAttachCtrl 单例驱动）。
  *  返回 { wrap, ctrl }：wrap 是透明热区，只有鼠标移到它（=控制条所在的底部区域）上才展开 ctrl。 */
-function makePerfCtrl(v) {
+function makePerfCtrl(v, path) {
   const wrap = document.createElement('div');
   wrap.className = 'perf-ctrl-wrap';
   wrap.innerHTML = `
@@ -7368,8 +10648,19 @@ function makePerfCtrl(v) {
         <div class="player-seek-knob"></div>
       </div>
       <div class="card-ctl-row">
-        <button class="card-ctl-btn" title="静音"></button>
-        <input type="range" min="0" max="100" value="0" class="player-vol card-vol" title="音量" />
+        <div class="card-ctl-left">
+          <button class="card-ctl-btn card-ctl-mute" title="静音"></button>
+          <input type="range" min="0" max="100" value="0" class="player-vol card-vol" title="音量" />
+        </div>
+        <div class="card-ctl-center">
+          <button class="card-ctl-btn card-ctl-back" title="快退"></button>
+          <button class="card-ctl-btn card-ctl-play" title="播放 / 暂停"></button>
+          <button class="card-ctl-btn card-ctl-fwd" title="快进"></button>
+        </div>
+        <div class="card-ctl-right">
+          <button class="card-ctl-btn card-ctl-rate" title="倍速（点击切换）"></button>
+          <button class="card-ctl-btn card-ctl-expand" title="在预览器中打开"></button>
+        </div>
       </div>
     </div>`;
   const ctrl = wrap.querySelector('.card-ctrl');
@@ -7377,10 +10668,57 @@ function makePerfCtrl(v) {
   const seek = ctrl.querySelector('.player-seek');
   const fill = ctrl.querySelector('.player-seek-fill');
   const knob = ctrl.querySelector('.player-seek-knob');
-  const muteBtn = ctrl.querySelector('.card-ctl-btn');
+  const muteBtn = ctrl.querySelector('.card-ctl-mute');
   const vol = ctrl.querySelector('.card-vol');
+  const playBtn = ctrl.querySelector('.card-ctl-play');
+  const backBtn = ctrl.querySelector('.card-ctl-back');
+  const fwdBtn = ctrl.querySelector('.card-ctl-fwd');
+  const rateBtn = ctrl.querySelector('.card-ctl-rate');
+  const expandBtn = ctrl.querySelector('.card-ctl-expand');
 
   const syncMuteIcon = () => { muteBtn.innerHTML = (v.muted || v.volume === 0) ? CARD_VOL_OFF : CARD_VOL_ON; };
+  const syncPlayIcon = () => { playBtn.innerHTML = v.paused ? CARD_PLAY_ICO : CARD_PAUSE_ICO; };
+
+  // 与画廊卡片一致的居中播放 / 快退 / 快进
+  playBtn.addEventListener('click', () => {
+    if (v.paused) v.play().catch(() => { /* 忽略 */ });
+    else v.pause();
+    syncPlayIcon();
+    peerPlayApply(path, !v.paused, v);
+  });
+  syncPlayIcon();
+
+  const seekStep = Math.max(1, Number(state.cfg?.videoSeekStep) || 10);
+  backBtn.innerHTML = CARD_BACK_ICO;
+  fwdBtn.innerHTML = CARD_FWD_ICO;
+  backBtn.title = `快退 ${seekStep} 秒`;
+  fwdBtn.title = `快进 ${seekStep} 秒`;
+  const nudge = (dir) => {
+    if (!(v.duration > 0)) return;
+    const t = Math.min(v.duration - 0.05, Math.max(0, v.currentTime + dir * seekStep));
+    try { v.currentTime = t; } catch { /* 忽略 */ }
+    peerSeekApply(path, v.currentTime, v);
+  };
+  backBtn.addEventListener('click', () => nudge(-1));
+  fwdBtn.addEventListener('click', () => nudge(1));
+
+  // 倍速：与画廊共用全局档位
+  rateBtn.textContent = cardRateText(v.playbackRate || cardRateStored);
+  rateBtn.addEventListener('click', () => {
+    const i = CARD_RATES.indexOf(cardRateStored);
+    cardRateStored = CARD_RATES[(i + 1) % CARD_RATES.length] ?? 1;
+    localStorage.setItem('cardRate', String(cardRateStored));
+    v.playbackRate = cardRateStored;
+    rateBtn.textContent = cardRateText(cardRateStored);
+    applyCardRateGlobal();
+  });
+
+  // 在预览器中打开
+  expandBtn.innerHTML = CARD_EXPAND_ICO;
+  expandBtn.addEventListener('click', () => {
+    const idx = state.filtered.findIndex((it) => it.path === path);
+    if (idx >= 0) openViewer(idx);
+  });
 
   const setFromPointer = (e) => {
     const r = seek.getBoundingClientRect();
@@ -7394,8 +10732,8 @@ function makePerfCtrl(v) {
   seek.addEventListener('pointermove', (e) => { if (dragging) setFromPointer(e); });
   seek.addEventListener('pointerup', () => {
     dragging = false;
-    // 双向同步：拖动结束后画廊里的同文件卡片连播放头一起跳转
-    if (v.duration && v._perfPath) peerSeekApply(v._perfPath, v.currentTime, v);
+    // 双向同步：拖动结束后画廊 / 元信息面板里同文件实例一起跳转
+    if (v.duration) peerSeekApply(path, v.currentTime, v);
   });
   seek.addEventListener('pointercancel', () => { dragging = false; });
 
@@ -7427,19 +10765,27 @@ function perfAttachCtrl(v, path, host) {
   v._perfWrap?.remove();
   v._perfWrap = null;
   v._perfCtrl = null;
-  const { wrap, ctrl } = makePerfCtrl(v);
+  const { wrap, ctrl } = makePerfCtrl(v, path);
   host.appendChild(wrap);
   v._perfWrap = wrap;
   v._perfCtrl = ctrl;
+  v.dataset.src = path; // 供元信息面板进度跟随 / 通用 peer 同步取路径
 
   // 全局卡片音量（与画廊一致）；静音跟随表演设置，用户可用按钮临时解除
   v.volume = Math.min(1, Math.max(0, (state.cfg?.cardVolume ?? 20) / 100));
+  v.playbackRate = cardRateStored; // 倍速与画廊全局档位一致
 
   // 每个池内视频只绑一次监听器（防止卡片快切上百帧后监听器堆积）：
   // timeupdate 同时驱动外部进度记录与「当前控制条」UI；ctrl 每帧重建，通过 v._perfCtrl 现取现用
   if (!v._perfBound) {
     v._perfBound = true;
     let lastTick = 0;
+    const syncPlayIcon = () => {
+      const b = v._perfCtrl?.querySelector('.card-ctl-play');
+      if (b) b.innerHTML = v.paused ? CARD_PLAY_ICO : CARD_PAUSE_ICO;
+    };
+    v.addEventListener('play', syncPlayIcon);
+    v.addEventListener('pause', syncPlayIcon);
     v.addEventListener('timeupdate', () => {
       // 控制条进度（高频也要流畅，但只操作 DOM 样式）
       const c = v._perfCtrl;
@@ -7447,6 +10793,8 @@ function perfAttachCtrl(v, path, host) {
         const p = v.currentTime / v.duration;
         c.querySelector('.player-seek-fill').style.width = p * 100 + '%';
         c.querySelector('.player-seek-knob').style.left = p * 100 + '%';
+        // 元信息面板（暂停态）进度条跟随
+        syncInfoSeekFromPeer(v, p);
       }
       // 双向同步：广播给画廊里同文件卡片的进度条（对端暂停时连画面一起对齐）
       if (v.duration) peerSyncProgress(v._perfPath || path, v.currentTime, v.duration, v);
@@ -7475,9 +10823,10 @@ function perfAttachCtrl(v, path, host) {
 }
 
 /** 把视频挂进展示容器并起播（命中池则同步挂载，零加载延迟；未命中走异步兜底） */
-function perfShowVideo(path, host) {
+function perfShowVideo(path, host, guard) {
   const attach = (e) => {
     if (!e || !perf.active || !host.isConnected) return;
+    if (guard && !guard()) return; // 卡片已退出本次播放目标（异步加载期间换位）：不再挂载
     e.last = performance.now();
     // 裸元素挂载：清掉在别的模式（如幻灯片）残留的 class/样式
     e.v.className = '';
@@ -7578,6 +10927,7 @@ function enterPerf() {
   if (!state.currentDir || !perfMedia().length) { setStatus('当前目录没有可表演的媒体', true); return; }
   perf.active = true;
   perf.paused = false;
+  document.body.classList.add('perf-mode');
   // 非画廊视图：自动切换到画廊（表演依赖瀑布流布局与卡片预览）
   if ((state.cfg?.viewMode ?? 'grid') !== 'gallery') {
     state.cfg.viewMode = 'gallery';
@@ -7588,6 +10938,7 @@ function enterPerf() {
   if (perf.activatedImmersive) setImmersive(true);
   if (perfCfg().mute) muteAllCardPreviews();
   startPerfMode(perfCfg().mode || 'waterfall');
+  enterPerfDock();
   showTopToast('画廊表演中 · F2 设置 · 1-9/Tab 切模式 · 空格 暂停 · F1/Esc 退出');
 }
 
@@ -7595,6 +10946,7 @@ function exitPerf() {
   if (!perf.active) return;
   perf.active = false;
   perf.paused = false;
+  document.body.classList.remove('perf-mode');
   stopPerfTimers();
   perfModeCleanup(); // 各模式专属定时器/状态（mosaic 每格定时器等）
   previewSuspend.perf = false;
@@ -7606,7 +10958,7 @@ function exitPerf() {
   scroller.style.filter = '';
   scroller.style.transform = '';
   overlay.innerHTML = '';
-  closePerfSettings();
+  leavePerfDock();
   if (perf.activatedImmersive) { setImmersive(false); perf.activatedImmersive = false; }
   // 恢复视野内画廊预览播放
   scheduleAutoPreviews();
@@ -7619,9 +10971,20 @@ listen('tray-perf', () => {
 });
 
 // 窗口隐藏到托盘 / 最小化时，后端已回收全部 ffmpeg 视频类工作（转码流被杀）。
-// 暂停预览器视频避免僵等死流；进度已由 timeupdate 落账，窗口恢复后续播。
+// 暂停预览器视频避免僵等死流，并记录现场：窗口恢复时按此重建转码流或续播。
 listen('ffmpeg-released', () => {
   if (viewerCurKind !== 'video') return;
+  const idx = state.viewerIndex;
+  const item = state.filtered[idx];
+  if (!item) return;
+  const sec = Number(tcTimeline ? tcCur() : vVideo.currentTime) || 0;
+  viewerSuspendState = {
+    idx,
+    path: item.path,
+    sec: Math.max(0, sec),
+    wasPlaying: !vVideo.paused,
+    wasTranscode: !!tcTimeline,
+  };
   try { vVideo.pause(); } catch { /* 忽略 */ }
 });
 
@@ -7653,7 +11016,7 @@ function applyCardAudioGlobal() {
     if (!ctrl) return;
     const s = ctrl.querySelector('.card-vol');
     if (s && document.activeElement !== s) s.value = muted ? 0 : Math.round(vol * 100);
-    const b = ctrl.querySelector('.card-ctl-btn');
+    const b = ctrl.querySelector('.card-ctl-mute');
     if (b) b.innerHTML = (muted || vol === 0) ? CARD_VOL_OFF : CARD_VOL_ON;
   };
   content.querySelectorAll('video.auto-preview').forEach((v) => {
@@ -7697,9 +11060,9 @@ function startPerfMode(mode) {
   perfModeCleanup(); // 各模式专属定时器/状态（perf.rafId / perf.timer 已由上面统一清）
   perf.mode = mode;
   const overlay = $('perfOverlay');
-  // 定格类模式（卡片动画 / 阵列图案 / 幻灯片 / 封面流 / 走马灯 / 拼贴墙 / 粒子流 / 分屏）用覆盖层；瀑布流看真实画廊
-  const overlayModes = ['cards', 'array', 'slideshow', 'cover', 'carousel', 'mosaic', 'float', 'tunnel'];
-  const isOverlay = overlayModes.includes(mode);
+  // 只有瀑布流（模式1）直接看真实画廊并沿用画廊预览播放；
+  // 其余模式（含旧配置遗留的 split 等未知值）全部视为覆盖层，必须暂停画廊背景视频
+  const isOverlay = mode !== 'waterfall';
   overlay.classList.toggle('hidden', !isOverlay);
   // 必须显式挂 perf-overlay：背景模糊/压暗样式全靠它（初始 HTML 上没有）
   overlay.classList.toggle('perf-overlay', isOverlay);
@@ -7818,7 +11181,7 @@ function scheduleWaterfallJumpTimer() {
 }
 
 // 滚轮直接控制瀑布流方向（被动监听，不 preventDefault：现有手动滚动完全不受限制）
-scroller.addEventListener('wheel', (e) => {
+onPaneEl('scroller', 'wheel', (e) => {
   if (!perf.active || perf.mode !== 'waterfall' || perf.paused) return;
   if (!e.deltaY) return;
   if (perf.scrollMode === 'jump') return; // 随机跳动模式下滚轮只负责浏览，不改变方向
@@ -9588,6 +12951,8 @@ function tunSubCfg(shape) {
     count: sub.count ?? c.tunnelCount ?? 14,
     videos: sub.videos ?? c.tunnelVideos ?? 6,
     start: sub.start ?? c.tunnelStart ?? 30,
+    core: c.tunnelCoreVideos ?? 2, // 主轴同时播放张数（只播最前面几张）
+    wall: c.tunnelWallVideos ?? 2, // 氛围卡同时播放上限
   };
 }
 function tunSetSub(key, val) {
@@ -9625,6 +12990,8 @@ function startTunnel() {
   perf._tunDeck = list; // 牌堆：全部媒体轮转发牌，超出牌堆的卡按段位镜像/滤镜复用
   perf._tunDeal = 0;
   perf._tunT = 0; // 中央卡飘移相位时钟
+  perf._tunFail = new Map(); // 位置 1/2 兜底：不可播路径的冷却表（避免反复抢占氛围卡）
+  perf._tunPriorityUntil = 0; // 位置 1/2 让路窗口截止时间
   const overlay = $('perfOverlay');
   overlay.innerHTML = '';
   tunStage = document.createElement('div');
@@ -9821,6 +13188,7 @@ function tunAssign(card, idx) {
   const item = deck[card.core ? idx % deck.length : card._deckIdx]; // 主轴循环素材，氛围卡按旗标索引
   card.kind = item.kind;
   card.path = item.path;
+  card._vidSkipUntil = 0; // 换装后清掉上次内容的挂载冷却
   const a = perfAspect(item);
   card.aspect = Math.max(0.2, a.w / a.h);
   card.el.classList.remove('ghost');
@@ -10030,7 +13398,7 @@ function tunDetachVid(card) {
   if (!card._vid) return;
   card._vid = false;
   const pv = card.media.querySelector('video');
-  if (pv) perfDetachVideo(pv);
+  if (pv) { pv.pause(); perfDetachVideo(pv); } // 立刻暂停：脱离 DOM 不作为，否则仍在后台解码
   card.img.style.display = '';
   card.lastBlur = -1; // 强制下帧重估深度模糊
 }
@@ -10081,6 +13449,7 @@ function tunIntegrate(dt, cfg) {
         tunDetachVid(card);
         tunAssign(card); // 主轴循环素材
         tunPose(card); // 换媒体后比例可能变化
+        perf._tunVidTk = 0; // 主轴换位：让本帧末尾的 tick 立即执行，新进入 1/2 的卡马上挂视频
       }
       tunApply(card, cfg);
     }
@@ -10091,7 +13460,7 @@ function tunIntegrate(dt, cfg) {
       if (card.z > g.near) {
         card.z -= card.core ? g.coreSpan : g.span;
         tunDetachVid(card);
-        if (card.core) { tunAssign(card); tunPose(card); } // 主轴循环素材；氛围卡槽位内容固定
+        if (card.core) { tunAssign(card); tunPose(card); perf._tunVidTk = 0; } // 主轴换位 → 立即重排视频
       }
       if (!card.core && g.shape === 'space' && card.spinRz) {
         // 少量氛围卡自转 + 自漂移，漂出 1.6R 反弹
@@ -10215,9 +13584,27 @@ function tunRetint() {
   }
 }
 
-/** 视频优先级：⓪前 3 张主轴卡无条件保播（最高优先级，直到完全消失回绕才停，不占名额）
- *  ①主轴近处（占半预算）→②氛围近处→③主轴第四张起→④其他；进入起播点深度才具资格，ghost 永不播放
- *  250ms 节流：管道卡数多时每帧跑 filter+4 路 sort 开销大 */
+/** 主轴卡的视频是否真的已挂载并在播放（用于位置 1/2 的保播兜底判定） */
+function tunCardPlaying(card) {
+  const pv = card.media.querySelector('video');
+  return !!(pv && pv.isConnected && !pv.paused && !pv.error);
+}
+
+/** 位置 1/2 是否「卡住」：有画面却停着 / 报错才算；还在加载（无元素或 readyState<2）给足时间 */
+function tunCardStuck(card, now) {
+  const pv = card.media.querySelector('video');
+  if (pv) {
+    if (pv.error) return true;
+    if (!pv.getAttribute('src')) return true; // 元素被回收成空壳（无 src）也算卡住
+    return pv.isConnected && pv.paused && pv.readyState >= 2;
+  }
+  return now - (card._vidAt || 0) > 8000; // 异步创建/加载中不判死，超时才兜底
+}
+
+/** 视频优先级：
+ *  ⓪主轴只播最前面的 coreN 张（设置项，默认 2 张），其余主轴卡不播、不占解码性能；
+ *  ①氛围卡使用剩余名额；位置 1/2 播不出来时自动释放其它卡让路（见下方兜底判定）。
+ *  ghost 永不播放。250ms 节流：管道卡数多时每帧跑 filter+多路 sort 开销大 */
 function tunVideosTick(cfg) {
   const g = tunGeo;
   const now = performance.now();
@@ -10237,26 +13624,156 @@ function tunVideosTick(cfg) {
   }
   const byDepth = (a, b) => b[1] - a[1];
   coreNear.sort(byDepth); wallNear.sort(byDepth); coreFar.sort(byDepth); wallFar.sort(byDepth);
-  const capNear = Math.ceil(maxN / 2);
+  // 主轴卡按深度（近→远）排序：只播最前面的 coreN 张（默认 2 张，后面的不占性能）
+  const coresByFront = coreNear.concat(coreFar).sort((x, y) => y[0].z - x[0].z).map((e) => e[0]);
+  const coreN = Math.max(0, Math.min(maxN, Math.min(8, Math.round(sub.core ?? 2))));
+  const corePlay = coresByFront.slice(0, coreN);
+  const prime = corePlay.slice(0, 2); // 位置 1/2
+  // 氛围卡同时播放上限（默认 2 张），与主轴共用总名额
+  const wallN = Math.max(0, Math.min(8, Math.round(sub.wall ?? 2)));
+  // 上一轮为 1/2 让路后有一个短暂的「只保主轴」窗口，避免氛围卡立刻抢回名额导致来回抖动
+  const priorityHold = perf._tunPriorityUntil && now < perf._tunPriorityUntil;
   const order = [];
-  // ⓪ 前 3 张主轴卡：最高优先级，不受起播点/名额限制（回绕时已完全消失，由积分循环 detach）
-  const frontSet = new Set();
-  for (const c of coreNear.concat(coreFar).sort((x, y) => y[0].z - x[0].z).map((e) => e[0]).slice(0, 3)) {
-    frontSet.add(c); order.push(c);
+  const picked = new Set();
+  const take = (c) => { if (!picked.has(c)) { picked.add(c); order.push(c); } };
+  // ⓪ 主轴：只取最前面 coreN 张视频卡
+  for (const c of corePlay) take(c);
+  if (!priorityHold) {
+    // ① 氛围卡：最多 wallN 张，且只能用剩余名额
+    let wallCount = 0;
+    for (const [c] of wallNear) {
+      if (wallCount >= wallN || order.length >= maxN) break;
+      order.push(c); wallCount++;
+    }
+    for (const [c] of wallFar) {
+      if (wallCount >= wallN || order.length >= maxN) break;
+      order.push(c); wallCount++;
+    }
   }
-  for (const [c] of coreNear) if (!frontSet.has(c) && order.length < capNear) order.push(c); // ① 主轴近处
-  for (const [c] of wallNear) if (order.length < maxN) order.push(c);    // ② 氛围近处
-  for (const [c] of coreFar) if (order.length < maxN) order.push(c);     // ③ 主轴第四张起
-  for (const [c] of wallFar) if (order.length < maxN) order.push(c);     // ④ 其他卡片
   const play = new Set(order);
+  // 自愈：_vid 仍为 true 但卡片里已经没有视频元素（视频被同文件的其他卡复用搬走），
+  // 复位标记并恢复封面；异步挂载中的卡给 1.5s 宽限，避免把正在加载的视频判死
   for (const card of vids) {
-    if (play.has(card) && !card._vid) {
-      card._vid = true;
-      card.img.style.display = 'none';
-      perfShowVideo(card.path, card.media);
+    if (!card._vid) continue;
+    if (card.media.querySelector('video')) continue;
+    if (now - (card._vidAt || 0) < 1500) continue;
+    card._vid = false;
+    card.img.style.display = '';
+  }
+  // 清理「没在播放集合里却挂着视频」的孤儿：perfShowVideo 的异步兜底可能在卡片
+  // 已经退出播放集合后才完成挂载，若不扫掉，深处的卡会继续播放并占解码器
+  for (const card of tunCards) {
+    if (!card.media) continue;
+    const pv = card.media.querySelector('video');
+    if (!pv) continue;
+    if (!play.has(card) || !card._vid) {
+      pv.pause();
+      perfDetachVideo(pv);
+      card._vid = false;
+      card.img.style.display = '';
       card.lastBlur = -1;
-    } else if (!play.has(card) && card._vid) {
-      tunDetachVid(card);
+    }
+  }
+  // 先释放：把名额/解码器让给主轴（氛围卡优先摘除），再挂载新视频，避免瞬时超编
+  for (const card of vids) {
+    if (!play.has(card) && card._vid) tunDetachVid(card);
+  }
+  // 按优先级挂载：同一文件在视频池里只有一个元素，按 order 优先级分配，
+  // 高优先卡需要时直接从低优先卡手里接管，保证位置 1/2 永远优先拿到视频
+  const claimed = new Set(); // 本轮已被更高优先卡占用的文件
+  for (const card of order) {
+    if (card.kind !== 'video') continue;
+    if (claimed.has(card.path)) { // 同文件只能给一张卡：低优先卡让出
+      if (card._vid) tunDetachVid(card);
+      continue;
+    }
+    if (card._vid) {
+      const pv = card.media.querySelector('video');
+      // 元素在但 src 已被 LRU 回收清空：等同未挂载，本轮直接重建，避免「空元素占位永远不播」
+      if (pv && pv.getAttribute('src')) { claimed.add(card.path); continue; }
+      if (pv) { pv.pause(); perfDetachVideo(pv); }
+      card._vid = false; // 标记在播但元素已被别人拿走 / 已被回收
+      card.img.style.display = '';
+    }
+    if ((card._vidSkipUntil || 0) > now) continue; // 挂载超时冷却中：先显示封面，稍后重试
+    const e = perfVidPool.get(card.path);
+    if (e && e.v.isConnected && e.v.parentElement !== card.media) {
+      // 同一视频正挂在别的卡上：按优先级接管（低优先卡的标记与封面同步复位）
+      const owner = tunCards.find((cd) => cd.media === e.v.parentElement);
+      if (owner) { owner._vid = false; owner.img.style.display = ''; owner.lastBlur = -1; }
+      e.v.pause();
+      e.v.remove();
+    }
+    claimed.add(card.path);
+    card._vid = true;
+    card._vidAt = now;
+    // 封面不立刻隐藏：等视频真正有画面再撤，否则加载失败/慢时会留下空透明卡
+    perfShowVideo(card.path, card.media, () => card._vid);
+    card.lastBlur = -1;
+  }
+  // 封面/视频显隐同步：视频就绪才隐藏封面；迟迟没有视频元素则超时回退封面，避免空卡
+  for (const card of order) {
+    if (card.kind !== 'video' || !card._vid) continue;
+    const pv = card.media.querySelector('video');
+    if (!pv) {
+      if (now - (card._vidAt || 0) > 8000) {
+        card._vid = false;
+        card._vidSkipUntil = now + 8000;
+        card.img.style.display = '';
+        card.lastBlur = -1;
+      }
+      continue;
+    }
+    if (pv.readyState >= 2) card.img.style.display = 'none';
+    else if (card.img.style.display === 'none') card.img.style.display = ''; // 回退/重载期间先露封面
+  }
+  // 位置 1/2：已挂载但意外暂停的直接拉起，确保不出现「挂着不播」
+  if (!perf.paused) {
+    for (const c of prime) {
+      if (c.kind !== 'video' || !c._vid) continue;
+      const pv = c.media.querySelector('video');
+      if (pv && pv.isConnected && pv.paused && pv.readyState >= 2) pv.play().catch(() => {});
+    }
+  }
+  // 主轴 1/2 兜底判定：视频卡挂载后 1.2s 仍未真正播放，说明资源被其他卡占用/卡死，
+  // 立即释放其余所有卡片视频给 1/2 让路；让路窗口内只保主轴；
+  // 释放后仍不行（格式不支持等）则视为不可播，8s 内不再抢占氛围卡
+  if (!perf.paused) {
+    const fail = perf._tunFail || (perf._tunFail = new Map());
+    const stuck = prime.filter((c) => c.kind === 'video' && c._vid
+      && tunCardStuck(c, now) && (fail.get(c.path) || 0) < now);
+    if (stuck.length) {
+      // 元素已报错（格式不支持等）：直接判死，不浪费其余卡片的资源
+      const errored = stuck.filter((c) => { const pv = c.media.querySelector('video'); return !!(pv && pv.error); });
+      for (const c of errored) {
+        fail.set(c.path, now + 8000);
+        c._vid = false;
+        c._vidSkipUntil = now + 8000;
+        c.img.style.display = '';
+        c.lastBlur = -1;
+      }
+      const retry = stuck.filter((c) => !errored.includes(c));
+      let freed = 0;
+      if (retry.length) {
+        for (const card of vids) {
+          if (prime.includes(card) || !card._vid) continue;
+          tunDetachVid(card);
+          freed++;
+        }
+      }
+      if (freed) {
+        perf._tunPriorityUntil = now + 1500; // 让路窗口：暂时只保主轴，避免氛围卡立刻抢回
+        for (const c of retry) { c._vid = false; c._vidAt = now; c.img.style.display = ''; } // 下轮重新挂载
+      } else if (retry.length) {
+        // 确实播不了（资源不足等）：解冻封面，8s 内不再反复抢占，避免留下空透明卡
+        for (const c of retry) {
+          fail.set(c.path, now + 8000);
+          c._vid = false;
+          c._vidSkipUntil = now + 8000;
+          c.img.style.display = '';
+          c.lastBlur = -1;
+        }
+      }
     }
   }
 }
@@ -10324,13 +13841,57 @@ function tunResize() {
   }
 }
 
-// ─── 表演设置面板（半透明居中；主 TAB 选中即切换表演模式） ───
+// ─── 表演设置面板（演出中=顶部悬浮下滑；非演出=居中弹窗） ───
+let perfDockTimer = 0;
+
+/** 进入表演：把设置卡片切换为顶部悬浮形态（默认收起，鼠标贴顶滑出） */
+function enterPerfDock() {
+  const m = $('perfModal');
+  const wasOpen = !m.classList.contains('hidden');
+  m.classList.remove('hidden');
+  m.classList.add('perf-dock');
+  m.classList.toggle('show', wasOpen);
+  if (wasOpen) syncPerfUI();
+}
+/** 退出表演：还原为隐藏的居中弹窗 */
+function leavePerfDock() {
+  clearTimeout(perfDockTimer);
+  const m = $('perfModal');
+  m.classList.remove('perf-dock', 'show');
+  m.classList.add('hidden');
+}
+function showPerfDock() {
+  const m = $('perfModal');
+  if (!m.classList.contains('perf-dock')) return;
+  clearTimeout(perfDockTimer);
+  if (!m.classList.contains('show')) { syncPerfUI(); m.classList.add('show'); }
+}
+/** 鼠标离开面板后延迟收起（持续移动不重置，保证按时隐藏） */
+function hidePerfDockSoon() {
+  const m = $('perfModal');
+  if (!m.classList.contains('perf-dock')) return;
+  clearTimeout(perfDockTimer);
+  perfDockTimer = setTimeout(() => {
+    if ($('perfCard').matches(':hover')) return;
+    m.classList.remove('show');
+    saveCfg();
+  }, 260);
+}
+
 function openPerfSettings() {
   syncPerfUI();
-  $('perfModal').classList.remove('hidden');
+  const m = $('perfModal');
+  if (document.body.classList.contains('perf-mode')) {
+    m.classList.remove('hidden');
+    m.classList.add('perf-dock', 'show');
+    return;
+  }
+  m.classList.remove('hidden');
 }
 function closePerfSettings() {
-  $('perfModal').classList.add('hidden');
+  const m = $('perfModal');
+  if (m.classList.contains('perf-dock')) m.classList.remove('show');
+  else m.classList.add('hidden');
   saveCfg();
 }
 
@@ -10451,6 +14012,8 @@ function syncPerfUI() {
   $('perfTunSpeedVal').textContent = ts.speed + 'x';
   $('perfTunCount').value = String(Math.max(6, Math.min(36, ts.count)));
   $('perfTunVideos').value = String(ts.videos);
+  $('perfTunCoreVideos').value = String(Math.max(1, Math.min(6, c.tunnelCoreVideos ?? 2)));
+  $('perfTunWallVideos').value = String(Math.max(0, Math.min(6, c.tunnelWallVideos ?? 2)));
   $('perfTunStart').value = String(ts.start);
   $('perfTunStartVal').textContent = ts.start + '%';
   $('perfTunNearZ').value = String(c.tunnelNearZ ?? 800);
@@ -10459,7 +14022,7 @@ function syncPerfUI() {
   $('perfTunFarZVal').textContent = (c.tunnelFarZ ?? 3300) + 'px';
   $('perfTunDOF').value = String(c.tunnelDof ?? 6);
   $('perfTunDOFVal').textContent = (c.tunnelDof ?? 6) + '';
-  $('perfTunNeon').checked = c.tunnelNeon !== false;
+  $('perfTunNeon').classList.toggle('on', c.tunnelNeon !== false);
   $('perfTunNeonEnter').value = String(c.tunnelNeonEnter ?? 0);
   $('perfTunNeonEnterVal').textContent = (c.tunnelNeonEnter ?? 0) + '%';
   $('perfTunNeonWidth').value = String(c.tunnelNeonWidth ?? 2);
@@ -10511,11 +14074,21 @@ document.querySelectorAll('.perfTab').forEach((b) =>
     const c = ensurePerfCfg();
     c.mode = b.dataset.perf; // 选中 TAB 即切换表演模式
     syncPerfUI();
+    $('perfBody').scrollTop = 0; // 切模式后回到顶部
     saveCfg();
     if (perf.active) startPerfMode(c.mode);
   }));
 $('perfClose').addEventListener('click', closePerfSettings);
 $('perfBackdrop').addEventListener('click', closePerfSettings);
+// 演出中：鼠标贴顶 8px 滑出设置面板；离开面板稍后收起
+document.addEventListener('mousemove', (e) => {
+  if (!document.body.classList.contains('perf-mode')) return;
+  if (e.clientY <= 8) showPerfDock();
+});
+$('perfCard').addEventListener('mouseenter', () => {
+  if (document.body.classList.contains('perf-mode')) clearTimeout(perfDockTimer);
+});
+$('perfCard').addEventListener('mouseleave', () => hidePerfDockSoon());
 
 // 模式1 子设置
 $('perfWfSpeed').addEventListener('input', (e) => {
@@ -10928,6 +14501,16 @@ $('perfTunVideos').addEventListener('change', (e) => {
   saveCfg();
   if (perf.active && perf.mode === 'tunnel') tunVideosTick(perfCfg()); // 起播上限热应用
 });
+$('perfTunCoreVideos').addEventListener('change', (e) => {
+  ensurePerfCfg().tunnelCoreVideos = Math.max(1, Math.min(6, Number(e.target.value) || 2));
+  saveCfg();
+  if (perf.active && perf.mode === 'tunnel') tunVideosTick(perfCfg()); // 立即生效
+});
+$('perfTunWallVideos').addEventListener('change', (e) => {
+  ensurePerfCfg().tunnelWallVideos = Math.max(0, Math.min(6, Number(e.target.value) || 0));
+  saveCfg();
+  if (perf.active && perf.mode === 'tunnel') tunVideosTick(perfCfg()); // 立即生效
+});
 $('perfTunStart').addEventListener('input', (e) => {
   tunSetSub('start', Math.max(5, Math.min(90, Number(e.target.value) || 30)));
   $('perfTunStartVal').textContent = e.target.value + '%';
@@ -10954,8 +14537,10 @@ $('perfTunDOF').addEventListener('input', (e) => {
   $('perfTunDOFVal').textContent = e.target.value;
   saveCfg(); // 下一帧 tunApply 即生效
 });
-$('perfTunNeon').addEventListener('change', (e) => {
-  ensurePerfCfg().tunnelNeon = e.target.checked;
+$('perfTunNeon').addEventListener('click', (e) => {
+  const next = !e.target.classList.contains('on');
+  e.target.classList.toggle('on', next);
+  ensurePerfCfg().tunnelNeon = next;
   saveCfg();
   tunNeonFront(); // 立即生效（暂停时也一样）：关闭→清掉全部残留点亮（含闪烁中的），开启→点亮所有越过进入时机深度的卡
 });

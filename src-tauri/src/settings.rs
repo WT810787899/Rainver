@@ -13,6 +13,14 @@ pub fn open_media(path: String) -> Result<(), String> {
         .map_err(|e| format!("打开失败: {e}"))
 }
 
+/// 在系统文件资源管理器中打开所在目录并选中该文件
+#[tauri::command]
+pub fn reveal_path(path: String) -> Result<(), String> {
+    let p = canonicalize_checked(&path)?;
+    tauri_plugin_opener::reveal_item_in_dir(p)
+        .map_err(|e| format!("打开资源管理器失败: {e}"))
+}
+
 /// Mica 材质开关（Win11 云母背景；非 Windows 平台忽略）
 #[tauri::command]
 pub fn set_mica(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {

@@ -32,6 +32,7 @@ serde_json = "1"
 base64 = "0.22"
 tiny_http = "0.12"
 walkdir = "2"
+memchr = "2"
 blake3 = "1"
 image = { version = "0.25", features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }
 kamadak-exif = "0.6"        # EXIF 方向自动旋转

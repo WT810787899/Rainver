@@ -286,6 +286,8 @@ fn scan_dir_batched(
             continue;
         }
         let ft = entry.file_type();
+        // 元数据只取一次：size 与 modified 共用，避免每个文件多一次系统调用
+        let meta = entry.metadata().ok();
         let (kind, ext, size) = if ft.is_dir() {
             if deep {
                 continue; // 穿透结果里不放文件夹，文件区双击/操作都针对文件
@@ -303,18 +305,15 @@ fn scan_dir_batched(
                 None if include_all => MediaKind::Other,
                 None => continue,
             };
-            let size = match entry.metadata() {
-                Ok(m) => m.len(),
-                Err(_) => continue, // 无权限或已删除 → 跳过，避免崩溃
+            let Some(m) = meta.as_ref() else {
+                continue; // 无权限或已删除 → 跳过，避免崩溃
             };
-            (kind, ext, size)
+            (kind, ext, m.len())
         } else {
             continue; // 符号链接 / 设备等
         };
 
-        let modified = entry
-            .metadata()
-            .ok()
+        let modified = meta
             .and_then(|m| m.modified().ok())
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs())

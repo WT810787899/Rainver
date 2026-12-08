@@ -7,7 +7,9 @@
 mod config;
 mod files;
 mod fs;
+mod logging;
 mod media_info;
+mod search;
 mod settings;
 mod thumb;
 mod utils;
@@ -19,6 +21,8 @@ use tauri::{
 };
 
 fn main() {
+    logging::init();
+    logging::install_panic_hook();
     // WebView2 自动播放策略：环境变量由 WebView2 Loader 在创建环境时直接读取，
     // 比 tauri.conf.json 的 additionalBrowserArgs 更可靠（不依赖 wry 参数管道）。
     // 注意：仅在 WebView2 环境首次创建（无同数据目录存活进程）时生效。
@@ -29,6 +33,7 @@ fn main() {
     );
 
     tauri::Builder::default()
+        .manage(search::SearchState::new())
         .plugin(tauri_plugin_store::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -75,6 +80,15 @@ fn main() {
             thumb::cancel_sprite,           // L131c：杀正在跑的逐帧生成 ffmpeg
             media_info::get_media_info,     // 单项元信息（含音频封面）
             media_info::get_media_props,    // 属性面板：帧率/分辨率/编码等
+            search::search_index_status,    // 全盘索引：状态 / 条目数 / 体积
+            search::search_query,           // 全盘索引：查询（分页，仅当前页补读大小）
+            search::search_index_rebuild,   // 全盘索引：强制全量重建
+            search::search_index_update,    // 全盘索引：立即增量追赶
+            search::search_index_set_enabled, // 全盘索引：开关（需管理员）
+            search::search_index_clear,     // 全盘索引：清空快照
+            search::search_index_ensure,    // 全盘索引：按需加载（切到全盘范围）
+            search::search_index_unload,    // 全盘索引：释放内存（切回本目录）
+            search::search_elevate_and_restart, // 全盘索引：以管理员身份重启
             config::load_config,            // 读取持久化配置
             config::save_config,            // 保存配置（含热键/并发副作用）
             config::reset_config,           // 重置全部设置
@@ -83,6 +97,7 @@ fn main() {
             config::save_window_geometry,   // 保存窗口大小/位置
             config::load_window_geometry,   // 读取窗口大小/位置
             settings::open_media,           // 系统默认程序打开
+            settings::reveal_path,          // 资源管理器打开所在目录并选中
             settings::set_mica,             // Mica 开关
             settings::set_window_opacity,   // 窗口全局不透明度
             settings::toggle_fullscreen,    // 窗口全屏原子切换（最大化态安全）
@@ -99,11 +114,16 @@ fn main() {
             files::rename_item,             // 重命名文件/文件夹
             files::save_screenshot,         // 保存截图
             files::capture_window,          // L240：截取窗口画面（非视频截图）
+            files::find_subtitles,          // 扫描视频同目录字幕
+            files::read_subtitle_bytes,     // 读取字幕原始字节（前端按编码解码）
         ])
 
         .setup(|app| {
             // ─── 读取配置 ───
             let cfg = config::read_config(app.handle());
+            // 全盘索引：仅当已启用才在后台加载/追赶（不会每次启动全量扫描）
+            let search_state = app.state::<search::SearchState>().inner().clone();
+            search::startup(app.handle().clone(), &search_state, &cfg);
 
             // ─── 托盘 ───
             let show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
@@ -212,7 +232,7 @@ fn main() {
             // 所以在 Exit 上主动 kill + wait（wait 顺带回收进程句柄，
             // 否则每次启停都漏一个句柄，跑久了句柄表会耗尽）。
             if let tauri::RunEvent::Exit = event {
-                thumb::kill_all_remuxes();
+                thumb::shutdown_all();
             }
         });
 

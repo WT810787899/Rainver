@@ -3452,6 +3452,7 @@ dependencies = [
  "image",
  "kamadak-exif",
  "log",
+ "memchr",
  "metaflac",
  "mp4ameta",
  "num_cpus",

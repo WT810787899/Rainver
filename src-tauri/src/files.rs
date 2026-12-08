@@ -749,3 +749,103 @@ fn serde_json_lenient(text: &str) -> Result<Vec<String>, String> {
     }
     Ok(out)
 }
+
+// ═══════════════════════════════════════════════════════
+// 字幕支持：扫描视频同目录字幕 + 读取原始字节（由前端按编码解码）
+// ═══════════════════════════════════════════════════════
+const SUBTITLE_EXTS: &[&str] = &["srt", "ass", "ssa", "vtt"];
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtitleFile {
+    pub path: String,
+    pub name: String,
+    pub ext: String,
+    /// 与视频同名或同名前缀（前端优先自动选中）
+    pub matched: bool,
+}
+
+/// 字幕与视频文件名相关度：0 完全同名，1 同名前缀（.chs / _en / 空格等分隔）
+fn subtitle_rank(video_stem: &str, sub_stem: &str) -> Option<u8> {
+    if sub_stem == video_stem {
+        return Some(0);
+    }
+    if let Some(rest) = sub_stem.strip_prefix(video_stem) {
+        let first = rest.chars().next()?;
+        if matches!(first, '.' | '_' | '-' | ' ' | '[' | '(') {
+            return Some(1);
+        }
+    }
+    None
+}
+
+/// 扫描视频所在目录的字幕文件，按相关度排序（同名优先，其次同名前缀，最后其他字幕）
+#[tauri::command]
+pub fn find_subtitles(video_path: String) -> Result<Vec<SubtitleFile>, String> {
+    let vp = crate::utils::canonicalize_checked(&video_path)?;
+    let Some(parent) = vp.parent() else {
+        return Ok(Vec::new());
+    };
+    let stem = vp
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let Ok(rd) = std::fs::read_dir(parent) else {
+        return Ok(Vec::new());
+    };
+    let mut rows: Vec<(u8, SubtitleFile)> = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let ext = p
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if !SUBTITLE_EXTS.contains(&ext.as_str()) {
+            continue;
+        }
+        let sub_stem = p
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let rank = subtitle_rank(&stem, &sub_stem);
+        rows.push((
+            rank.unwrap_or(99),
+            SubtitleFile {
+                path: p.to_string_lossy().into_owned(),
+                name: p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                ext,
+                matched: rank.is_some(),
+            },
+        ));
+    }
+    rows.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()))
+    });
+    Ok(rows.into_iter().map(|(_, f)| f).collect())
+}
+
+/// 读取字幕原始字节（base64）——编码识别交给前端 TextDecoder（UTF-8/GBK/UTF-16 等）
+#[tauri::command]
+pub fn read_subtitle_bytes(path: String) -> Result<String, String> {
+    use base64::Engine as _;
+    let p = crate::utils::canonicalize_checked(&path)?;
+    let ext = p
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if !SUBTITLE_EXTS.contains(&ext.as_str()) {
+        return Err("不是字幕文件".into());
+    }
+    let bytes = std::fs::read(&p).map_err(|e| format!("读取字幕失败: {e}"))?;
+    if bytes.len() > 32 * 1024 * 1024 {
+        return Err("字幕文件过大".into());
+    }
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+}

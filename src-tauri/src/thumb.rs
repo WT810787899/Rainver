@@ -186,13 +186,18 @@ pub async fn get_thumbnail(
                     height: wh.1,
                 })
             } else {
-                // 缓存命中：宽高同样从伴随元数据读回（画廊按媒体宽高比排版需要）
-                let (w, h) = read_dims_meta(&dir, &key);
-                let (w, h) = if w.is_some() {
-                    (w, h)
-                } else {
-                    read_dims_meta(&dir, &format!("{key}{tag}"))
-                };
+                // 缓存命中：宽高优先取缩略图实际尺寸（画廊按媒体宽高比排版需要）。
+                // 手机竖拍视频的编码分辨率是横的，显示方向由容器旋转元数据决定，
+                // ffmpeg 出图时已自动转正；只读旧元数据里的编码分辨率会把竖屏
+                // 视频排成横屏卡片，这里读图片尺寸也顺带纠正了旧缓存。
+                let (w, h) = thumb_image_dims(&out).unwrap_or_else(|| {
+                    let (w, h) = read_dims_meta(&dir, &key);
+                    if w.is_some() {
+                        (w, h)
+                    } else {
+                        read_dims_meta(&dir, &format!("{key}{tag}"))
+                    }
+                });
                 Ok(ThumbResult {
                     thumb_path: out.to_string_lossy().into_owned(),
                     duration: dur_cache,
@@ -1254,6 +1259,27 @@ fn stop_transcode_stream_inner() {
             // receiver drop 后，读取线程的 tx.send 会失败，线程自动退出
         }
     }
+}
+
+/// 进程退出兜底：停转码流、抽帧雪碧图和全部重封装，避免留下孤儿 ffmpeg。
+/// 先 drain 出子进程再逐个 kill/wait，不在持锁期间做阻塞操作。
+pub fn shutdown_all() {
+    TRANSCODE_GEN.fetch_add(1, Ordering::SeqCst);
+    let _ = active_stream_id().lock().unwrap().take();
+    let entries: Vec<StreamEntry> = {
+        let mut map = transcode_streams().lock().unwrap();
+        map.drain().map(|(_, e)| e).collect()
+    };
+    for entry in entries {
+        if let Some(child) = entry.child {
+            if let Ok(mut c) = child.lock() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+    cancel_sprite();
+    kill_all_remuxes();
 }
 
 /// 取消所有正在运行的预览重封装（全屏播放开始时调用，释放 CPU/IO）
@@ -2473,8 +2499,17 @@ fn make_video_thumb(src: &Path, out: &Path, req: u32) -> Result<(Option<f64>, (O
     }
     let err = String::from_utf8_lossy(&output.stderr);
     let duration = parse_ffmpeg_duration(&err);
-    let (w, h) = parse_ffmpeg_dims(&err);
+    // 尺寸以生成的首帧图片实际尺寸为准：ffmpeg 会按容器旋转元数据自动转正，
+    // 而 stderr 里的编码分辨率对手机竖拍视频是横的（会把竖屏卡片排成横屏）
+    let (w, h) = thumb_image_dims(out).unwrap_or_else(|| parse_ffmpeg_dims(&err));
     Ok((duration, (w, h)))
+}
+/// 已生成缩略图的实际宽高（读取图片头，开销可忽略）；失败返回 None
+fn thumb_image_dims(path: &Path) -> Option<(Option<u32>, Option<u32>)> {
+    match image::image_dimensions(path) {
+        Ok((w, h)) if w > 0 && h > 0 => Some((Some(w), Some(h))),
+        _ => None,
+    }
 }
 /// 解析 ffmpeg stderr 中的 Duration 行 → 秒
 pub(crate) fn parse_ffmpeg_duration(s: &str) -> Option<f64> {
